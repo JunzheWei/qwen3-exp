@@ -1,30 +1,28 @@
-# Build qwen3_engine on macOS (clang + Homebrew libomp) and Linux (gcc + libgomp).
-# Apple clang has no -ladvance/-lgomp support; OpenMP runtime is libomp there.
+# Build qwen3_engine_optimized on macOS (Apple Silicon / Intel) and Linux (ARM64 / x86_64).
+# Uses pure C11 + POSIX pthreads + ARM NEON/DotProd/I8MM/FP16 intrinsics (with scalar fallback).
+# Zero external runtime dependencies beyond libc, libm, and libpthread.
 
 UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
 CC ?= cc
-CFLAGS ?= -O3 -DNDEBUG -pipe -Wall
-LDFLAGS ?=
 
-ifeq ($(UNAME_S),Darwin)
-OMP_PREFIX := $(shell brew --prefix libomp 2>/dev/null)
-INCLUDES := -I$(OMP_PREFIX)/include
-OMP_LIBDIR := -L$(OMP_PREFIX)/lib -Wl,-rpath,$(OMP_PREFIX)/lib
-OMP_LIBS := -lomp
+BASE_CFLAGS := -O3 -DNDEBUG -pipe -Wall -fno-math-errno -fno-trapping-math
+
+ifeq ($(UNAME_M),arm64)
+ARCH_CFLAGS := -mcpu=native
+else ifeq ($(UNAME_M),aarch64)
+ARCH_CFLAGS := -mcpu=native
 else
-# Linux: gcc -fopenmp links libgomp automatically; no extra -I/-L needed
-# unless libomp is installed from a non-default prefix.
-INCLUDES :=
-OMP_LIBDIR :=
-OMP_LIBS :=
+ARCH_CFLAGS := -march=native
 endif
+
+CFLAGS ?= $(BASE_CFLAGS) $(ARCH_CFLAGS)
+LDFLAGS ?=
 
 all: qwen3_engine_optimized
 
 qwen3_engine_optimized: qwen3_engine.c cJSON.c cJSON.h
-	$(CC) $(CFLAGS) -Xpreprocessor -fopenmp qwen3_engine.c cJSON.c \
-		$(INCLUDES) $(OMP_LIBDIR) $(OMP_LIBS) -lm $(LDFLAGS) \
-		-o qwen3_engine_optimized
+	$(CC) $(CFLAGS) qwen3_engine.c cJSON.c -lpthread -lm $(LDFLAGS) -o qwen3_engine_optimized
 
 clean:
 	rm -f qwen3_engine_optimized

@@ -1,17 +1,24 @@
 /*
+ * qwen3_engine.c
+ *
+ * A high-performance minimal runtime for Qwen 3 models (<= 4B), written from
+ * scratch in pure C11. Zero external dependencies beyond libc, libm, pthreads,
+ * and cJSON.
+ *
+ * Key CPU optimizations:
+ *   - 4-row-pair-interleaved Q4_0 weights (FP16 scales, 64B aligned) for layers
+ *     and 4-row-interleaved Q8_0 for tied embeddings / LM head
+ *   - ARMv8.2+ NEON DotProd (vdotq_s32) GEMV for decode and ARMv8.6 I8MM
+ *     (vmmlaq_s32) 4x8 tiled GEMM for batched prefill (with portable fallbacks)
+ *   - Persistent work-stealing pthread pool with hybrid spin/sleep barriers and
+ *     heterogeneous-core-aware decode vs prefill thread counts
+ *   - Fused QKV projection, fused Up+Gate+SwiGLU, fused O/Down residual adds
+ *   - Contiguous FP16 KV cache [num_kv, max_tokens, head_dim] with GQA-grouped
+ *     NEON attention (4x KV cache reuse) and precomputed RoPE cos/sin tables
+ *   - Zero-copy mmap + parallel BF16->Q4/Q8 safetensors loader
+ *   - Single-pass top-k sampler and per-turn TTFT / TPOT / token speed display
+ */
 
-qwen3_engine.c
-
-A minimal runtime for Qwen 3 models, sizes 4B and below, written from scratch in pure C.
-Uses zero external code or libraries, except libc, libm, and cJSON.
-
-For a speed bump, this may be compiled with OpenMP if your compiler supports it.
-
-*/
-
-
-//Include  e v e r y t h i n g
-//Yes, we do actually use all of this stuff
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
@@ -24,53 +31,65 @@ For a speed bump, this may be compiled with OpenMP if your compiler supports it.
 #include <time.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 
-//Unix-specific stuff
 #include <unistd.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <termios.h>
+#include <sys/stat.h>
+
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
+#endif
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "cJSON.h"
 
-
-//Some fixed filenames we append to the given directory and look for
 #define CONFIG_FILENAME "config.json"
 #define MODEL_FILENAME "model.safetensors"
 #define INDEX_FILENAME "model.safetensors.index.json"
 #define TOKENIZER_FILENAME "tokenizer.json"
 
-//The quantization group size
-//I left this relatively small for better accuracy; 4-bit quant crunches models down quite a bit
 #define Q_GROUP_SIZE 32
-
-//Length of the buffer (in characters) to use for user-typed input
-//If you're inputting more than 1MiB of text then uhh... why?
+#define PREFILL_CHUNK 64
 #define INPUT_BUFFER_SIZE 1048576
 
-//All (well, most) typedefs are placed here, to prevent the compiler from complaining about not knowing what anything is
-typedef struct model_layer model_layer;
-typedef struct matrix matrix;
-typedef struct q_matrix q_matrix;
-typedef struct inf_workspace inf_workspace;
-typedef struct model model;
-
-
-//If requested, replace all quantized matrices with normal ones
-#ifdef ALL_FLOATS
-#define q_matrix matrix
-#define create_qmatrix create_matrix
-#define qmat_mul_mat mat_mul_mat
-#define destroy_qmatrix destroy_matrix
-#endif
-
-
-//Macro to get control key codes, usage: C('X')
 #define C(a) ((a) & ~64)
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+typedef __fp16 q_fp16_t;
+#define HAVE_NATIVE_FP16 1
+#else
+typedef float q_fp16_t;
+#define HAVE_NATIVE_FP16 0
+#endif
 
-//My own errno for error propogation
-//yes, this was a last-minute hack, and no, I'm not really happy about it
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+#define HAVE_NEON_DOTPROD 1
+#else
+#define HAVE_NEON_DOTPROD 0
+#endif
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+#define HAVE_NEON_I8MM 1
+#else
+#define HAVE_NEON_I8MM 0
+#endif
+
+typedef struct thread_pool thread_pool;
+typedef struct q4_matrix q4_matrix;
+typedef struct q8_matrix q8_matrix;
+typedef struct model_layer model_layer;
+typedef struct model model;
+typedef struct inf_workspace inf_workspace;
+
 int my_errno = 0;
-
 
 /*
 ================================================================================
@@ -78,48 +97,56 @@ int my_errno = 0;
 ================================================================================
 */
 
-
-//Allocate a STRing buffer and Output the conCATenation of the two given strings
-//Returns NULL on allocation failure, else returns a buffer that you must free when done
-//Note: Like stdlib functions, don't pass NULL or malformed strings or it'll blow up
-char* astrocat(const char* str1, const char* str2)
+static inline double now_sec(void)
 {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
-	char* newstr = (char*)malloc(sizeof(char) * (strlen(str1) + strlen(str2) + 1));
+static void* xaligned_alloc(size_t alignment, size_t size)
+{
+	if (size == 0) {
+		size = alignment;
+	}
+	size_t padded = (size + alignment - 1) & ~(alignment - 1);
+	void* ptr = NULL;
+	if (posix_memalign(&ptr, alignment, padded) != 0) {
+		return NULL;
+	}
+	return ptr;
+}
+
+static void* xaligned_calloc(size_t alignment, size_t size)
+{
+	void* ptr = xaligned_alloc(alignment, size);
+	if (ptr != NULL) {
+		memset(ptr, 0, size);
+	}
+	return ptr;
+}
+
+static char* astrocat(const char* str1, const char* str2)
+{
+	char* newstr = (char*)malloc(strlen(str1) + strlen(str2) + 1);
 	if (newstr == NULL) {
 		return NULL;
 	}
-
 	strcpy(newstr, str1);
 	strcat(newstr, str2);
-
 	return newstr;
 }
 
-
-//Get the size of the given file and return it
-//Returns -1 for failure (nonexistent file, etc)
-off_t get_filesize(const char* filename)
+static off_t get_filesize(const char* filename)
 {
-
-	FILE* file = fopen(filename, "rb");
-	if (file == NULL) {
+	struct stat st;
+	if (stat(filename, &st) != 0) {
 		return -1;
 	}
-
-	fseek(file, 0, SEEK_END);
-	off_t filesize = ftello(file);
-
-	fclose(file);
-
-	return filesize;
+	return st.st_size;
 }
 
-
-//64-bit implementation of xorshift PRNG
-//Source: https://en.wikipedia.org/wiki/Xorshift
-//Slightly modified to fit my needs
-uint64_t xorshift64(uint64_t* state)
+static inline uint64_t xorshift64(uint64_t* state)
 {
 	uint64_t x = *state;
 	x ^= x << 13;
@@ -129,690 +156,1967 @@ uint64_t xorshift64(uint64_t* state)
 	return x;
 }
 
+static inline float bf16tof(uint16_t bf)
+{
+	uint32_t u = ((uint32_t)bf) << 16;
+	float f;
+	memcpy(&f, &u, sizeof(f));
+	return f;
+}
+
+static inline float swish(float x)
+{
+	return x / (1.0f + expf(-x));
+}
 
 /*
 ================================================================================
-                                 Matrix code
+                       Persistent Work-Stealing Thread Pool
 ================================================================================
 */
 
+typedef void (*pool_fn_t)(void* ctx, int start, int end, int tid);
 
-//Matrix struct
-//Note: This isn't meant to be created/accessed/destroyed directly.  Use the functions instead.
-struct matrix {
+typedef struct __attribute__((aligned(64))) {
+	atomic_uint gen;
+	atomic_int sleeping;
+	int wid;
+	thread_pool* pool;
+	pthread_t thread;
+} pool_worker_slot;
 
-	//Public (read-only)
-	int rows; //Size in rows
-	int cols; //Size in columns
+struct thread_pool {
+	int max_threads;     /* Total threads including main thread */
+	int decode_threads;  /* Optimal active thread count for memory-bound GEMV */
+	int prefill_threads; /* Optimal active thread count for compute-bound GEMM */
 
-	//Private
-	int row_stride; //Number of elements to skip forward in order to go down one row
-	int col_stride; //Number of elements to skip forward in order to go forward one column
-	uint8_t is_reference_window; //Boolean.  If set, this is a window into another matrix's data, and we do not own *data.
-	//Note: Nothing should care if this is a reference window or not except destroy_matrix()
+	pool_worker_slot* workers; /* max_threads - 1 worker slots */
 
-	float* data; //The raw float data buffer, which gets accessed using the stride attributes
+	pthread_mutex_t sleep_mtx;
+	pthread_cond_t sleep_cv;
+	atomic_int stop;
+
+	/* Current dispatched job */
+	pool_fn_t fn;
+	void* ctx;
+	int total_items;
+	int chunk_size;
+	atomic_int next_item;
+	atomic_int done_count;
 };
 
-
-//Small helper to do the pointer math for matrix access
-//This is the preferred way to access matrix elements in user code:
-//float element = *mat_rowcol(x, row, col);
-//*mat_rowcol(x, row, col) = element;
-static inline float* mat_rowcol(matrix* x, int row, int col)
+static void detect_cpu_topology(int* out_ncpu, int* out_pcores)
 {
-	assert(row >= 0 && row < x->rows);
-	assert(col >= 0 && col < x->cols);
-	return x->data + x->row_stride * row + x->col_stride * col;
+	int ncpu = 1;
+	int pcores = 0;
+
+#ifdef __APPLE__
+	size_t sz = sizeof(ncpu);
+	if (sysctlbyname("hw.ncpu", &ncpu, &sz, NULL, 0) != 0 || ncpu < 1) {
+		ncpu = 1;
+	}
+	sz = sizeof(pcores);
+	if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &sz, NULL, 0) != 0 || pcores < 1) {
+		pcores = ncpu;
+	}
+#else
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	ncpu = (n > 0) ? (int)n : 1;
+	pcores = ncpu;
+#endif
+
+	*out_ncpu = ncpu;
+	*out_pcores = pcores;
 }
 
-
-//If you want to access the elements like a flat array in row-major order, you may also use this
-static inline float* mat_elem(matrix* x, int elem)
+static void* pool_worker_main(void* arg)
 {
-	assert((elem / x->cols) >= 0 && (elem / x->cols) < x->rows);
-	assert((elem % x->cols) >= 0 && (elem % x->cols) < x->cols);
-	return mat_rowcol(x, elem / x->cols, elem % x->cols);
+	pool_worker_slot* slot = (pool_worker_slot*)arg;
+	thread_pool* pl = slot->pool;
+	const int tid = slot->wid + 1;
+
+#ifdef __APPLE__
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+
+	unsigned int my_gen = 0;
+	while (1) {
+		unsigned int g;
+		int spins = 0;
+		while ((g = atomic_load_explicit(&slot->gen, memory_order_acquire)) == my_gen) {
+			if (atomic_load_explicit(&pl->stop, memory_order_acquire)) {
+				return NULL;
+			}
+			if (atomic_load_explicit(&slot->sleeping, memory_order_acquire)) {
+				pthread_mutex_lock(&pl->sleep_mtx);
+				while (atomic_load_explicit(&slot->gen, memory_order_acquire)
+					       == my_gen
+				       && atomic_load_explicit(&slot->sleeping,
+							       memory_order_acquire)
+				       && !atomic_load_explicit(&pl->stop, memory_order_acquire)) {
+					pthread_cond_wait(&pl->sleep_cv, &pl->sleep_mtx);
+				}
+				pthread_mutex_unlock(&pl->sleep_mtx);
+			} else {
+				if (++spins < 4096) {
+#if defined(__aarch64__)
+					__builtin_arm_yield();
+#endif
+				} else {
+					sched_yield();
+					spins = 0;
+				}
+			}
+		}
+
+		my_gen = g;
+		const int total = pl->total_items;
+		const int chunk = pl->chunk_size;
+		pool_fn_t fn = pl->fn;
+		void* ctx = pl->ctx;
+
+		while (1) {
+			int s = atomic_fetch_add_explicit(&pl->next_item, chunk,
+							  memory_order_relaxed);
+			if (s >= total) {
+				break;
+			}
+			int e = s + chunk;
+			if (e > total) {
+				e = total;
+			}
+			fn(ctx, s, e, tid);
+		}
+
+		atomic_fetch_add_explicit(&pl->done_count, 1, memory_order_release);
+	}
 }
 
-
-//Create a new matrix of the given size, and return a pointer to it
-//Returns NULL on failure
-//All matrix elements are initialized to zero
-matrix* create_matrix(int rows, int cols)
+static thread_pool* pool_create(int user_threads)
 {
+	int ncpu = 1, pcores = 1;
+	detect_cpu_topology(&ncpu, &pcores);
 
-	assert(rows > 0 && cols > 0);
-
-	//Allocate some memory for the thing
-	matrix* x = (matrix*)malloc(sizeof(matrix));
-	if (x == NULL) {
+	thread_pool* pl = (thread_pool*)xaligned_calloc(64, sizeof(thread_pool));
+	if (pl == NULL) {
 		return NULL;
 	}
 
-	//Initialize parameters
-	x->rows = rows;
-	x->cols = cols;
-	x->row_stride = cols;
-	x->col_stride = 1;
-	x->is_reference_window = 0;
-
-	//Allocate float buffer
-	x->data = (float*)calloc(rows * cols, sizeof(float));
-
-	//If it failed, make sure we don't leak and return failure
-	if (x->data == NULL) {
-		free(x);
-		return NULL;
+	if (user_threads > 0) {
+		pl->max_threads = user_threads;
+		pl->decode_threads = user_threads;
+		pl->prefill_threads = user_threads;
+	} else {
+#ifdef __APPLE__
+		/* On Apple Silicon (e.g., M4 4P+6E):
+		 *   P+2 threads (6 on M4) saturates unified memory bandwidth (~95 GB/s)
+		 *   and maximizes both GEMV decode and GEMM prefill without oversubscribing
+		 *   E-cores or causing spin-barrier preemption tails. */
+		if (pcores < ncpu) {
+			int opt = pcores + 2;
+			if (opt > ncpu) {
+				opt = ncpu;
+			}
+			pl->max_threads = opt;
+			pl->decode_threads = opt;
+			pl->prefill_threads = opt;
+		} else {
+			pl->max_threads = ncpu;
+			pl->decode_threads = ncpu;
+			pl->prefill_threads = ncpu;
+		}
+#else
+		pl->max_threads = ncpu;
+		pl->decode_threads = ncpu;
+		pl->prefill_threads = ncpu;
+#endif
 	}
 
-	return x;
-}
-
-
-//Create a duplicate of another matrix
-//Can be used to create a concrete version of a window if needed
-//Returns NULL on failure
-matrix* duplicate_matrix(matrix* base)
-{
-
-	matrix* x = create_matrix(base->rows, base->cols);
-	if (x == NULL) {
-		return NULL;
+	if (pl->max_threads < 1) {
+		pl->max_threads = 1;
+	}
+	if (pl->max_threads > 64) {
+		pl->max_threads = 64;
+	}
+	if (pl->decode_threads > pl->max_threads) {
+		pl->decode_threads = pl->max_threads;
+	}
+	if (pl->prefill_threads > pl->max_threads) {
+		pl->prefill_threads = pl->max_threads;
 	}
 
-	for (int row = 0; row < x->rows; row++) {
-		for (int col = 0; col < x->cols; col++) {
-			*mat_rowcol(x, row, col) = *mat_rowcol(base, row, col);
+	pthread_mutex_init(&pl->sleep_mtx, NULL);
+	pthread_cond_init(&pl->sleep_cv, NULL);
+	atomic_store(&pl->stop, 0);
+
+	int nworkers = pl->max_threads - 1;
+	if (nworkers > 0) {
+		pl->workers =
+			(pool_worker_slot*)xaligned_calloc(64, sizeof(pool_worker_slot) * nworkers);
+		if (pl->workers == NULL) {
+			free(pl);
+			return NULL;
+		}
+		for (int i = 0; i < nworkers; i++) {
+			atomic_store(&pl->workers[i].gen, 0);
+			atomic_store(&pl->workers[i].sleeping, 1);
+			pl->workers[i].wid = i;
+			pl->workers[i].pool = pl;
+			if (pthread_create(&pl->workers[i].thread, NULL, pool_worker_main,
+					   &pl->workers[i])
+			    != 0) {
+				pl->max_threads = i + 1;
+				if (pl->decode_threads > pl->max_threads) {
+					pl->decode_threads = pl->max_threads;
+				}
+				if (pl->prefill_threads > pl->max_threads) {
+					pl->prefill_threads = pl->max_threads;
+				}
+				break;
+			}
 		}
 	}
 
-	return x;
+#ifdef __APPLE__
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+
+	return pl;
 }
 
-
-//Copy all elements of one matrix into another
-//The matrices must have equal dimensions
-void matcpy(matrix* dest, matrix* src)
+static void pool_set_active_spin(thread_pool* pl, int n_threads)
 {
-
-	assert(dest->cols == src->cols);
-	assert(dest->rows == src->rows);
-
-	for (int row = 0; row < dest->rows; row++) {
-		for (int col = 0; col < dest->cols; col++) {
-			*mat_rowcol(dest, row, col) = *mat_rowcol(src, row, col);
-		}
+	int nworkers = pl->max_threads - 1;
+	if (nworkers <= 0) {
+		return;
 	}
-}
-
-
-//Create an **empty** matrix window
-//This MUST be initialized with set_matrix_window() before use!
-matrix* create_empty_matrix_window(void)
-{
-
-	//Allocate some remembery
-	matrix* win = (matrix*)malloc(sizeof(matrix));
-	if (win == NULL) {
-		return NULL;
+	int active_w = n_threads - 1;
+	if (active_w < 0) {
+		active_w = 0;
 	}
-
-	win->is_reference_window = 1;
-
-	return win;
+	if (active_w > nworkers) {
+		active_w = nworkers;
+	}
+	pthread_mutex_lock(&pl->sleep_mtx);
+	for (int i = 0; i < nworkers; i++) {
+		atomic_store_explicit(&pl->workers[i].sleeping, (i < active_w) ? 0 : 1,
+				      memory_order_release);
+	}
+	pthread_cond_broadcast(&pl->sleep_cv);
+	pthread_mutex_unlock(&pl->sleep_mtx);
 }
 
-
-//Move where/what a matrix window points to
-void set_matrix_window(matrix* win, const matrix* base, int rows, int cols, int row_offset,
-		       int col_offset)
+static void pool_sleep_all(thread_pool* pl)
 {
-
-	assert(win != NULL);
-	assert(base != NULL);
-	assert(rows > 0 && cols > 0);
-	assert(row_offset >= 0 && (row_offset + rows) <= base->rows);
-	assert(col_offset >= 0 && (col_offset + cols) <= base->cols);
-	assert(win->is_reference_window);
-
-	//Init parameters
-	win->rows = rows;
-	win->cols = cols;
-	win->row_stride = base->row_stride;
-	win->col_stride = base->col_stride;
-
-	//Move the data pointer to point to the first element in the window's view
-	//That way the window thinks, for all intents and purposes, that this is all the data it has
-	//It has no idea that its inherited stride values make no sense compared to its size, and it doesn't care
-	win->data = base->data + row_offset * base->row_stride + col_offset * base->col_stride;
+	pool_set_active_spin(pl, 1);
 }
 
-
-//Select a region of an existing matrix and return a window matrix by value
-//Use this for stack-based windows that you don't need to live in the heap
-matrix mat_select(const matrix* base, int rows, int cols, int row_offset, int col_offset)
+static void pool_dispatch(thread_pool* pl, pool_fn_t fn, void* ctx, int total_items, int chunk_size,
+			  int n_threads)
 {
-
-	assert(base != NULL);
-	assert(rows > 0 && cols > 0);
-	assert(row_offset >= 0 && (row_offset + rows) <= base->rows);
-	assert(col_offset >= 0 && (col_offset + cols) <= base->cols);
-
-	matrix win;
-
-	//Init parameters
-	win.is_reference_window = 1;
-	win.rows = rows;
-	win.cols = cols;
-	win.row_stride = base->row_stride;
-	win.col_stride = base->col_stride;
-
-	//Move the data pointer to point to the first element in the window's view
-	//That way the window thinks, for all intents and purposes, that this is all the data it has
-	//It has no idea that its inherited stride values make no sense compared to its size, and it doesn't care
-	win.data = base->data + row_offset * base->row_stride + col_offset * base->col_stride;
-
-	return win;
-}
-
-
-//Create a new matrix window and return a pointer to it
-//Returns NULL on failure
-//This can be used both to read from and write to other matrices!
-//If you want to concatenate multiple matrices, just create the destination
-//matrix beforehand and write your results into windows of that matrix
-//Note: You may create windows of windows and free them out of order,
-//      but no window may outlive the base matrix that owns the float buffer
-matrix* create_matrix_window(matrix* base, int rows, int cols, int row_offset, int col_offset)
-{
-
-	matrix* win = create_empty_matrix_window();
-	if (win == NULL) {
-		return NULL;
+	if (total_items <= 0) {
+		return;
+	}
+	if (chunk_size < 1) {
+		chunk_size = 1;
+	}
+	if (n_threads > pl->max_threads) {
+		n_threads = pl->max_threads;
+	}
+	if (n_threads < 1) {
+		n_threads = 1;
 	}
 
-	win->is_reference_window = 1;
+	int max_useful = (total_items + chunk_size - 1) / chunk_size;
+	if (n_threads > max_useful) {
+		n_threads = max_useful;
+	}
 
-	set_matrix_window(win, base, rows, cols, row_offset, col_offset);
-
-	return win;
-}
-
-
-//Deallocate a matrix
-void destroy_matrix(matrix* x)
-{
-
-	//No null deref, please
-	if (x == NULL) {
+	if (n_threads <= 1) {
+		fn(ctx, 0, total_items, 0);
 		return;
 	}
 
-	//If we own the float buffer, delete it
-	if (!x->is_reference_window) {
-		free(x->data);
+	const int aw = n_threads - 1;
+	pl->fn = fn;
+	pl->ctx = ctx;
+	pl->total_items = total_items;
+	pl->chunk_size = chunk_size;
+	atomic_store_explicit(&pl->next_item, 0, memory_order_relaxed);
+	atomic_store_explicit(&pl->done_count, 0, memory_order_relaxed);
+
+	int any_sleeping = 0;
+	for (int i = 0; i < aw; i++) {
+		if (atomic_load_explicit(&pl->workers[i].sleeping, memory_order_relaxed)) {
+			any_sleeping = 1;
+		}
+		atomic_fetch_add_explicit(&pl->workers[i].gen, 1, memory_order_release);
+	}
+	if (any_sleeping) {
+		pthread_mutex_lock(&pl->sleep_mtx);
+		pthread_cond_broadcast(&pl->sleep_cv);
+		pthread_mutex_unlock(&pl->sleep_mtx);
 	}
 
-	free(x);
-}
-
-
-//Transpose a matrix (modifies in-place)
-static inline void mat_transpose(matrix* x)
-{
-
-	//Swap around the row/col sizes
-	int temp = x->rows;
-	x->rows = x->cols;
-	x->cols = temp;
-
-	//And the stride values too
-	temp = x->row_stride;
-	x->row_stride = x->col_stride;
-	x->col_stride = temp;
-}
-
-
-//Computes matrix multiplication of left * right -> out
-//The output matrix must be of the proper dimensions to accept the result of the matrix multiplication
-//Fast paths use raw data pointers with row pointers cached outside the inner
-//loop so the compiler can auto-vectorize (NEON). The generic path below keeps
-//the original stride-aware indexing for windowed matrices.
-static inline const float* mat_row_ptr(const matrix* x, int row)
-{
-	return x->data + x->row_stride * row;
-}
-
-
-void mat_mul_mat(matrix* left, matrix* right, matrix* out)
-{
-
-	assert(left != NULL && right != NULL && out != NULL);
-	assert(left->cols == right->rows);
-	assert(out->rows == left->rows);
-	assert(out->cols == right->cols);
-
-	const int elements = left->cols;
-
-	//Matrix x column-vector fast path: every call site in the inference
-	//hot path is of this shape. Contiguous rows let the compiler emit
-	//NEON FMA without gather/scatter.
-	if (right->cols == 1 && out->cols == 1 && right->col_stride == 1 && left->col_stride == 1) {
-		const float* rvec = right->data;
-		float* odata = out->data;
-#pragma omp parallel for
-		for (int row = 0; row < out->rows; row++) {
-			const float* lrow = left->data + left->row_stride * row;
-			float acc = 0.0f;
-			for (int i = 0; i < elements; i++) {
-				acc += lrow[i] * rvec[i * right->row_stride];
-			}
-			odata[row * out->row_stride] = acc;
+	/* Main thread participates as tid = 0 */
+	while (1) {
+		int s = atomic_fetch_add_explicit(&pl->next_item, chunk_size, memory_order_relaxed);
+		if (s >= total_items) {
+			break;
 		}
+		int e = s + chunk_size;
+		if (e > total_items) {
+			e = total_items;
+		}
+		fn(ctx, s, e, 0);
+	}
+
+	int spins = 0;
+	while (atomic_load_explicit(&pl->done_count, memory_order_acquire) < aw) {
+		if (++spins < 4096) {
+#if defined(__aarch64__)
+			__builtin_arm_yield();
+#endif
+		} else {
+			sched_yield();
+			spins = 0;
+		}
+	}
+}
+
+static void pool_destroy(thread_pool* pl)
+{
+	if (pl == NULL) {
 		return;
 	}
+	int nworkers = pl->max_threads - 1;
+	pthread_mutex_lock(&pl->sleep_mtx);
+	atomic_store_explicit(&pl->stop, 1, memory_order_release);
+	pthread_cond_broadcast(&pl->sleep_cv);
+	pthread_mutex_unlock(&pl->sleep_mtx);
 
-	//Row x matrix fast path (head output: V [d x n] * scores [n x 1] is
-	//covered above; kept for completeness when right is row-major).
-#pragma omp parallel for
-	for (int row = 0; row < out->rows; row++) {
-		for (int col = 0; col < out->cols; col++) {
-
-			//Accumulate the dot product of the corresponding row of left
-			//and column of right into a double for extra precision
-			double out_element =
-				0; //Make sure to zero the damn thing first, idiot.  UB sucks.
-			for (int i = 0; i < elements; i++) {
-				out_element +=
-					*mat_rowcol(left, row, i) * *mat_rowcol(right, i, col);
-			}
-
-			*mat_rowcol(out, row, col) = out_element;
-		}
+	for (int i = 0; i < nworkers; i++) {
+		pthread_join(pl->workers[i].thread, NULL);
 	}
+	free(pl->workers);
+	pthread_cond_destroy(&pl->sleep_cv);
+	pthread_mutex_destroy(&pl->sleep_mtx);
+	free(pl);
 }
-
-
-//Multiply every element in the matrix by a scalar
-void mat_mul_scalar(matrix* x, float scalar)
-{
-	for (int row = 0; row < x->rows; row++) {
-		for (int col = 0; col < x->cols; col++) {
-			*mat_rowcol(x, row, col) *= scalar;
-		}
-	}
-}
-
-
-//Adds one matrix to another, and stores the result in the first matrix
-//The matrices must have equal dimensions
-void mat_add_mat(matrix* acc, matrix* value)
-{
-
-	assert(acc->rows == value->rows && acc->cols == value->cols);
-
-	for (int row = 0; row < acc->rows; row++) {
-		for (int col = 0; col < acc->cols; col++) {
-			*mat_rowcol(acc, row, col) += *mat_rowcol(value, row, col);
-		}
-	}
-}
-
-
-//Multiply one matrix by another element-wise, and store the result in the first matrix
-//The matrices must have equal dimensions
-void mat_mul_mat_elementwise(matrix* acc, matrix* value)
-{
-
-	assert(acc->rows == value->rows && acc->cols == value->cols);
-
-	for (int row = 0; row < acc->rows; row++) {
-		for (int col = 0; col < acc->cols; col++) {
-			*mat_rowcol(acc, row, col) *= *mat_rowcol(value, row, col);
-		}
-	}
-}
-
-
-//Add a scalar to each element in a matrix
-void mat_add_scalar(matrix* acc, float value)
-{
-	for (int row = 0; row < acc->rows; row++) {
-		for (int col = 0; col < acc->cols; col++) {
-			*mat_rowcol(acc, row, col) += value;
-		}
-	}
-}
-
-
-//Testing functions, don't use normally please
-/*
-void print_matrix(matrix *x) {
-
-    for (int row = 0; row < x->rows; row++) {
-        printf("[");
-        for (int col = 0; col < x->cols; col++) {
-            printf("%f\t", *mat_rowcol(x, row, col));
-        }
-        printf("]\n");
-    }
-
-}
-void fill_matrix(matrix *x, float *data) {
-    for (int row = 0; row < x->rows; row++) {
-        for (int col = 0; col < x->cols; col++) {
-            *mat_rowcol(x, row, col) = data[row*x->cols+col];
-        }
-    }
-}
-*/
-
 
 /*
 ================================================================================
-                                 Quantized matrix code
+                       Quantized Matrix Layouts & Kernels
 ================================================================================
 */
 
-
 /*
-Notes:
-
-If the row size of a qmat is not a multiple of the group size, there will be a group at the end
-of the row that is (cols % group_size) in size.  Keep this in mind for indexing.
-
-We're using affine 4-bit quantization.  Each packed element is the index + 7.
-To dequantize, do (q - 7) * scale
-This means that 7 is our zero point, and value 15 is unused (which is fine)
-
-For even indices, we store in the bottom of the byte.  For odd indicies, we store in the top of the byte.
-
-*/
-
-
-//Do not compile the quantized code if all-floats is requested
-#ifndef ALL_FLOATS
-
-
-//Le quantized matrix
-struct q_matrix {
-
-	int rows; //Size in rows
-	int cols; //Size in columns
-
-	int group_size; //The quantization group size
-
-	uint8_t* data; //The raw bitpacked quantized data
-
-	float* scale; //The quantization scales for each group
+ * 4-row-pair-interleaved Q4_0 matrix:
+ *   Group size = 32, rows padded to multiple of 4, cols padded to multiple of 32.
+ *   For each quad q = row/4 and block b = col/32:
+ *     ds[(q * nb + b) * 4 + 0..3] = 4 FP16 scales for rows 4q..4q+3
+ *     qs[(q * nb + b) * 64 + ...] = 64 bytes (1 cache line), packed for zero-shuffle
+ *       SDOT GEMV and I8MM GEMM:
+ *         [0..7]   lo: r0[0..7],   hi: r0[16..23]
+ *         [8..15]  lo: r1[0..7],   hi: r1[16..23]
+ *         [16..23] lo: r0[8..15],  hi: r0[24..31]
+ *         [24..31] lo: r1[8..15],  hi: r1[24..31]
+ *         [32..39] lo: r2[0..7],   hi: r2[16..23]
+ *         [40..47] lo: r3[0..7],   hi: r3[16..23]
+ *         [48..55] lo: r2[8..15],  hi: r2[24..31]
+ *         [56..63] lo: r3[8..15],  hi: r3[24..31]
+ *   Each nibble u in [0, 15] represents signed (u - 8) in [-8, +7].
+ */
+struct q4_matrix {
+	int rows;
+	int cols;
+	int n_quads;
+	int nb;
+	uint8_t* qs;
+	q_fp16_t* ds;
 };
 
+/*
+ * 4-row-interleaved Q8_0 matrix (for tied embeddings / LM head):
+ *   For each quad q = row/4 and block b = col/32:
+ *     ds[(q * nb + b) * 4 + 0..3] = 4 FP16 scales
+ *     qs[(q * nb + b) * 128 + k*32 + 0..31] = 32 int8 weights for row 4q+k
+ */
+struct q8_matrix {
+	int rows;
+	int cols;
+	int n_quads;
+	int nb;
+	int8_t* qs;
+	q_fp16_t* ds;
+};
 
-//Create a quantized matrix from a normal one with the given quantization group size
-//Returns NULL on failure
-//TODO: rename `index` to `quant`, as it is no longer an index into a quantization LUT and doesn't make sense in the code anymore
-q_matrix* create_qmatrix(matrix* base, int group_size)
+/* Quantized activation block for single-token decode (M=1) */
+typedef struct __attribute__((aligned(16))) {
+	float d;
+	int8_t qs[32];
+} block_q8_0;
+
+/* Pre-duplicated Q8_0 block for zero-shuffle Q4_0 SDOT GEMV:
+ * qs[0..15]=[0..7,0..7], qs[16..31]=[8..15,8..15],
+ * qs[32..47]=[16..23,16..23], qs[48..63]=[24..31,24..31] */
+typedef struct __attribute__((aligned(16))) {
+	float d;
+	int8_t qs[64];
+} block_q8_dup;
+
+/* Quantized activation pair block for batched prefill I8MM GEMM (2 tokens packed) */
+typedef struct __attribute__((aligned(16))) {
+	float d0;
+	float d1;
+	int8_t qs[64]; /* [0..15]=[t0[0..7],t1[0..7]], [16..31]=[t0[8..15],t1[8..15]], ... */
+} block_q8_pair;
+
+static void destroy_q4_matrix(q4_matrix* m)
 {
-
-	//Idiot check
-	//This used to be an assert, but I got lazy with error propogation
-	//in create_qmatrix_and_destroy() so this needed to tolerate NULLs
-	if (base == NULL) {
-		return NULL;
-	}
-
-	//Calculate the number of groups per row, and total number of groups overall
-	int groups_per_row = (base->cols / group_size);
-	if (base->cols % group_size != 0) { //Are we gonna have a tail group?
-		groups_per_row++;
-	}
-	int total_groups = groups_per_row * base->rows;
-
-	//Calculate how many uint8_t's we'll need to store our packed data
-	int num_packed_elements = base->rows * base->cols / 2;
-	if ((base->rows * base->cols) % 2 == 1) {
-		num_packed_elements++;
-	}
-
-
-	//Allocate memory for everything
-	q_matrix* x = (q_matrix*)malloc(sizeof(q_matrix));
-	if (x == NULL) {
-		return NULL;
-	}
-	x->data = (uint8_t*)calloc(
-		num_packed_elements,
-		sizeof(uint8_t)); // <- Use calloc here to avoid UB from reading uninitialized
-	x->scale =
-		(float*)malloc(sizeof(float) * total_groups); //    memory when doing the bitpacking
-	if (x->data == NULL || x->scale == NULL) {
-		free(x->data);
-		free(x->scale);
-		free(x);
-		return NULL;
-	}
-
-	//Set parameters
-	x->rows = base->rows;
-	x->cols = base->cols;
-	x->group_size = group_size;
-
-
-	//Go through the matrix and calculate the scale for each group
-	for (int row = 0; row < x->rows; row++) {
-
-		//In each row, we want to step through each group, and compute the scale
-		//group is the group index in the row, not the absolute index
-		for (int group = 0; group < groups_per_row; group++) {
-
-			//In each group, we want to step through the elements and find the absval max
-			//This is tricky, though, because the group can end prematurely at the end of a row
-			//So we need a stop condition that accounts for this
-			//The loop will stop if we reach the end of the group size OR the end of the row
-			float absmax = 0;
-			int elem_start =
-				(row * x->cols)
-				+ (group * group_size); //The starting point for this for loop
-			for (int elem = elem_start;
-			     (elem < elem_start + group_size) && (elem < (row + 1) * x->cols);
-			     elem++) {
-				absmax = fmaxf(fabsf(*mat_elem(base, elem)), absmax);
-			}
-
-			//If we hit a group of all zeros, force the scale to something nonzero
-			//because it can't be zero and it doesn't matter what it is if all elements are zero anyway
-			if (absmax == 0) {
-				absmax = 420.69f; //haha funny number go brrrrrt
-			}
-
-			x->scale[groups_per_row * row + group] = absmax / 7.0f;
-		}
-	}
-
-
-	//Aaaaaand now do the whole dance again to actually quantize the darn thing
-	for (int row = 0; row < x->rows; row++) {
-		for (int group = 0; group < groups_per_row; group++) {
-
-			//Get the scale for this group
-			float scale = x->scale[groups_per_row * row + group];
-
-			//Run through the group and quantize it!
-			//elem_start is calculated like that so we can account for groups at the end of a row that
-			//are smaller than normal groups, and the for loop stop condition is
-			//roughly "if we hit the end of the group or the end of the row"
-			int elem_start = (row * x->cols) + (group * group_size);
-			for (int elem = elem_start;
-			     (elem < elem_start + group_size) && (elem < (row + 1) * x->cols);
-			     elem++) {
-
-
-				//Figure out what our index *should* be
-				int index = lrintf(*mat_elem(base, elem) / scale);
-
-				//Now, figure out what it *actually* is
-				if (index > 7) {
-					index = 7;
-				}
-				if (index < -7) {
-					index = -7;
-				}
-
-				//Shift the range over from [-7,7] to [0,14] and bitpack it
-				index += 7;
-				if ((elem & 1) == 0) { //Even, store in bottom half of byte
-					x->data[elem >> 1] = (x->data[elem >> 1] & 0xF0) | index;
-				} else { //Odd, store in top half of byte
-					x->data[elem >> 1] =
-						(x->data[elem >> 1] & 0x0F) | (index << 4);
-				}
-			}
-		}
-	}
-
-
-	return x;
-}
-
-
-//Deallocate a q_matrix, pretty self-explanitory
-void destroy_qmatrix(q_matrix* x)
-{
-
-	if (x == NULL) {
+	if (m == NULL) {
 		return;
 	}
-
-	free(x->data);
-	free(x->scale);
-	free(x);
+	free(m->qs);
+	free(m->ds);
+	free(m);
 }
 
-
-//Left multiply a matrix by a quantized matrix
-//Same as mat_mul_mat(), but takes a quantized matrix instead of a normal one for its left matrix
-//TODO: rename `index` to `quant`, as it is no longer an index into a quantization LUT and doesn't make sense in the code anymore
-//Hot-path optimizations (values unchanged, same math):
-//  - Hoist group scale out of the inner loop: right[j] * scale * (q-7)
-//    becomes scale * (sum q*r - 7*sum r) per group. The two sums are
-//    accumulated in one pass over the packed nibbles.
-//  - Walk the packed bytes sequentially instead of recomputing
-//    (row*cols+j)>>1 and /group_size on every element.
-void qmat_mul_mat(q_matrix* left, matrix* right, matrix* out)
+static void destroy_q8_matrix(q8_matrix* m)
 {
+	if (m == NULL) {
+		return;
+	}
+	free(m->qs);
+	free(m->ds);
+	free(m);
+}
 
-	assert(left != NULL && right != NULL && out != NULL);
-	assert(left->cols == right->rows);
-	assert(out->rows == left->rows);
-	assert(out->cols == right->cols);
+/* Parallel BF16 -> Q4_0 quantizer (supports row-chunked streaming into quad range) */
+typedef struct {
+	const uint16_t* bf16;
+	q4_matrix* dst;
+	int base_row;
+	int chunk_rows;
+} q4_quant_ctx;
 
-	//Convenience vars
-	const int group_size = left->group_size;
-	const int cols = left->cols;
-	const int groups_per_row = (cols + group_size - 1) / group_size;
+static void quantize_q4_bf16_worker(void* arg, int lq0, int lq1, int tid)
+{
+	(void)tid;
+	q4_quant_ctx* c = (q4_quant_ctx*)arg;
+	const uint16_t* bf16 = c->bf16;
+	q4_matrix* m = c->dst;
+	const int base_row = c->base_row;
+	const int chunk_rows = c->chunk_rows;
+	const int cols = m->cols;
+	const int nb = m->nb;
+	const int base_q = base_row / 4;
 
-	//Matrix x column-vector fast path (all inference call sites).
-	if (right->cols == 1 && out->cols == 1) {
-		const float* rvec = right->data;
-		const int rstride = right->row_stride;
-		const uint8_t* packed = left->data;
-		const float* scales = left->scale;
-		float* odata = out->data;
-		const int ostride = out->row_stride;
+	for (int lq = lq0; lq < lq1; lq++) {
+		const int q = base_q + lq;
+		uint8_t* qptr = m->qs + (size_t)q * nb * 64;
+		q_fp16_t* dptr = m->ds + (size_t)q * nb * 4;
 
-#pragma omp parallel for
-		for (int row = 0; row < out->rows; row++) {
-			const uint8_t* row_packed = packed + (row * cols) / 2;
-			const float* row_scales = scales + row * groups_per_row;
-			float sum = 0.0f;
-			for (int g = 0; g < groups_per_row; g++) {
-				const int j0 = g * group_size;
-				const int j1 = (j0 + group_size < cols) ? (j0 + group_size) : cols;
-				const uint8_t* p = row_packed + j0 / 2;
-				float qsum = 0.0f;
-				float rsum = 0.0f;
-				int j = j0;
-				if ((j & 1) == 0) {
-					for (; j + 1 < j1; j += 2) {
-						uint8_t byte = *p++;
-						float r0 = rvec[j * rstride];
-						float r1 = rvec[(j + 1) * rstride];
-						qsum += (float)(byte & 0x0F) * r0
-							+ (float)(byte >> 4) * r1;
-						rsum += r0 + r1;
+		for (int b = 0; b < nb; b++) {
+			const int col0 = b * 32;
+			const int col_lim = (col0 + 32 <= cols) ? 32 : (cols - col0);
+			uint8_t u[4][32];
+
+			for (int k = 0; k < 4; k++) {
+				const int lr = lq * 4 + k;
+				if (lr >= chunk_rows) {
+					dptr[k] = (q_fp16_t)0.0f;
+					memset(u[k], 8, 32);
+					continue;
+				}
+				const uint16_t* src = bf16 + (size_t)lr * cols + col0;
+				float vals[32];
+				float amax = 0.0f;
+				float maxv = 0.0f;
+
+				for (int i = 0; i < col_lim; i++) {
+					float v = bf16tof(src[i]);
+					vals[i] = v;
+					float av = fabsf(v);
+					if (av > amax) {
+						amax = av;
+						maxv = v;
 					}
 				}
-				for (; j < j1; j++) {
-					const int elem = row * cols + j;
-					uint8_t byte = packed[elem >> 1];
-					int q = (elem & 1) ? (byte >> 4) : (byte & 0x0F);
-					float r = rvec[j * rstride];
-					qsum += (float)q * r;
-					rsum += r;
+				for (int i = col_lim; i < 32; i++) {
+					vals[i] = 0.0f;
 				}
-				sum += row_scales[g] * (qsum - 7.0f * rsum);
+
+				const float d = maxv / -8.0f;
+				const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+				dptr[k] = (q_fp16_t)d;
+
+				for (int i = 0; i < 32; i++) {
+					int xi = (int)(vals[i] * id + 8.5f);
+					if (xi < 0) {
+						xi = 0;
+					} else if (xi > 15) {
+						xi = 15;
+					}
+					u[k][i] = (uint8_t)xi;
+				}
 			}
-			odata[row * ostride] = sum;
+
+			for (int i = 0; i < 8; i++) {
+				qptr[0 + i] = (uint8_t)(u[0][i] | (u[0][i + 16] << 4));
+				qptr[8 + i] = (uint8_t)(u[1][i] | (u[1][i + 16] << 4));
+				qptr[16 + i] = (uint8_t)(u[0][i + 8] | (u[0][i + 24] << 4));
+				qptr[24 + i] = (uint8_t)(u[1][i + 8] | (u[1][i + 24] << 4));
+				qptr[32 + i] = (uint8_t)(u[2][i] | (u[2][i + 16] << 4));
+				qptr[40 + i] = (uint8_t)(u[3][i] | (u[3][i + 16] << 4));
+				qptr[48 + i] = (uint8_t)(u[2][i + 8] | (u[2][i + 24] << 4));
+				qptr[56 + i] = (uint8_t)(u[3][i + 8] | (u[3][i + 24] << 4));
+			}
+
+			qptr += 64;
+			dptr += 4;
+		}
+	}
+}
+
+static q4_matrix* alloc_q4_matrix(int rows, int cols)
+{
+	q4_matrix* m = (q4_matrix*)calloc(1, sizeof(q4_matrix));
+	if (m == NULL) {
+		return NULL;
+	}
+	m->rows = rows;
+	m->cols = cols;
+	m->n_quads = (rows + 3) / 4;
+	m->nb = (cols + 31) / 32;
+
+	m->qs = (uint8_t*)xaligned_alloc(64, (size_t)m->n_quads * m->nb * 64);
+	m->ds = (q_fp16_t*)xaligned_alloc(64, (size_t)m->n_quads * m->nb * 4 * sizeof(q_fp16_t));
+	if (m->qs == NULL || m->ds == NULL) {
+		destroy_q4_matrix(m);
+		return NULL;
+	}
+	return m;
+}
+
+/* Parallel BF16 -> Q8_0 quantizer (supports row-chunked streaming into quad range) */
+typedef struct {
+	const uint16_t* bf16;
+	q8_matrix* dst;
+	int base_row;
+	int chunk_rows;
+} q8_quant_ctx;
+
+static void quantize_q8_bf16_worker(void* arg, int lq0, int lq1, int tid)
+{
+	(void)tid;
+	q8_quant_ctx* c = (q8_quant_ctx*)arg;
+	const uint16_t* bf16 = c->bf16;
+	q8_matrix* m = c->dst;
+	const int base_row = c->base_row;
+	const int chunk_rows = c->chunk_rows;
+	const int cols = m->cols;
+	const int nb = m->nb;
+	const int base_q = base_row / 4;
+
+	for (int lq = lq0; lq < lq1; lq++) {
+		const int q = base_q + lq;
+		int8_t* qptr = m->qs + (size_t)q * nb * 128;
+		q_fp16_t* dptr = m->ds + (size_t)q * nb * 4;
+
+		for (int b = 0; b < nb; b++) {
+			const int col0 = b * 32;
+			const int col_lim = (col0 + 32 <= cols) ? 32 : (cols - col0);
+
+			for (int k = 0; k < 4; k++) {
+				const int lr = lq * 4 + k;
+				int8_t* dst_row = qptr + k * 32;
+				if (lr >= chunk_rows) {
+					dptr[k] = (q_fp16_t)0.0f;
+					memset(dst_row, 0, 32);
+					continue;
+				}
+				const uint16_t* src = bf16 + (size_t)lr * cols + col0;
+				float vals[32];
+				float amax = 0.0f;
+				for (int i = 0; i < col_lim; i++) {
+					float v = bf16tof(src[i]);
+					vals[i] = v;
+					float av = fabsf(v);
+					if (av > amax) {
+						amax = av;
+					}
+				}
+				for (int i = col_lim; i < 32; i++) {
+					vals[i] = 0.0f;
+				}
+				const float d = amax / 127.0f;
+				const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+				dptr[k] = (q_fp16_t)d;
+				for (int i = 0; i < 32; i++) {
+					int xi = (int)lrintf(vals[i] * id);
+					if (xi > 127) {
+						xi = 127;
+					} else if (xi < -127) {
+						xi = -127;
+					}
+					dst_row[i] = (int8_t)xi;
+				}
+			}
+
+			qptr += 128;
+			dptr += 4;
+		}
+	}
+}
+
+static q8_matrix* alloc_q8_matrix(int rows, int cols)
+{
+	q8_matrix* m = (q8_matrix*)calloc(1, sizeof(q8_matrix));
+	if (m == NULL) {
+		return NULL;
+	}
+	m->rows = rows;
+	m->cols = cols;
+	m->n_quads = (rows + 3) / 4;
+	m->nb = (cols + 31) / 32;
+
+	m->qs = (int8_t*)xaligned_alloc(64, (size_t)m->n_quads * m->nb * 128);
+	m->ds = (q_fp16_t*)xaligned_alloc(64, (size_t)m->n_quads * m->nb * 4 * sizeof(q_fp16_t));
+	if (m->qs == NULL || m->ds == NULL) {
+		destroy_q8_matrix(m);
+		return NULL;
+	}
+	return m;
+}
+
+static void q8_embedding_lookup(const q8_matrix* emb, int token, float* out)
+{
+	const int q = token >> 2;
+	const int lane = token & 3;
+	const int nb = emb->nb;
+	const int cols = emb->cols;
+	const int8_t* qbase = emb->qs + (size_t)q * nb * 128 + lane * 32;
+	const q_fp16_t* dbase = emb->ds + (size_t)q * nb * 4 + lane;
+
+	for (int b = 0; b < nb; b++) {
+		const float d = (float)dbase[b * 4];
+		const int8_t* src = qbase + (size_t)b * 128;
+		const int col0 = b * 32;
+		const int lim = (col0 + 32 <= cols) ? 32 : (cols - col0);
+		for (int i = 0; i < lim; i++) {
+			out[col0 + i] = (float)src[i] * d;
+		}
+	}
+}
+
+/* Online FP32 -> pre-duplicated Q8_0 activation quantizer for zero-shuffle Q4_0 SDOT */
+static inline void quantize_32_f32_to_q8_dup(const float* __restrict__ p,
+					     block_q8_dup* __restrict__ dst)
+{
+#if defined(__aarch64__)
+	float32x4_t v0 = vld1q_f32(p + 0);
+	float32x4_t v1 = vld1q_f32(p + 4);
+	float32x4_t v2 = vld1q_f32(p + 8);
+	float32x4_t v3 = vld1q_f32(p + 12);
+	float32x4_t v4 = vld1q_f32(p + 16);
+	float32x4_t v5 = vld1q_f32(p + 20);
+	float32x4_t v6 = vld1q_f32(p + 24);
+	float32x4_t v7 = vld1q_f32(p + 28);
+
+	float32x4_t m0 = vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1));
+	float32x4_t m1 = vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3));
+	float32x4_t m2 = vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5));
+	float32x4_t m3 = vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7));
+	float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+
+	const float d = amax / 127.0f;
+	const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+	dst->d = d;
+
+	int8x8_t q0 = vqmovn_s16(vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v0, id))),
+					      vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v1, id)))));
+	int8x8_t q1 = vqmovn_s16(vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v2, id))),
+					      vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v3, id)))));
+	int8x8_t q2 = vqmovn_s16(vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v4, id))),
+					      vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v5, id)))));
+	int8x8_t q3 = vqmovn_s16(vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v6, id))),
+					      vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v7, id)))));
+
+	vst1q_s8(dst->qs + 0, vcombine_s8(q0, q0));
+	vst1q_s8(dst->qs + 16, vcombine_s8(q1, q1));
+	vst1q_s8(dst->qs + 32, vcombine_s8(q2, q2));
+	vst1q_s8(dst->qs + 48, vcombine_s8(q3, q3));
+#else
+	float amax = 0.0f;
+	for (int i = 0; i < 32; i++) {
+		float av = fabsf(p[i]);
+		if (av > amax) {
+			amax = av;
+		}
+	}
+	const float d = amax / 127.0f;
+	const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+	dst->d = d;
+	int8_t q[32];
+	for (int i = 0; i < 32; i++) {
+		int xi = (int)lrintf(p[i] * id);
+		if (xi > 127) {
+			xi = 127;
+		} else if (xi < -127) {
+			xi = -127;
+		}
+		q[i] = (int8_t)xi;
+	}
+	for (int c = 0; c < 4; c++) {
+		memcpy(dst->qs + c * 16, q + c * 8, 8);
+		memcpy(dst->qs + c * 16 + 8, q + c * 8, 8);
+	}
+#endif
+}
+
+static void quantize_f32_to_q8_dup(const float* __restrict__ src, block_q8_dup* __restrict__ dst,
+				   int cols)
+{
+	const int nb = (cols + 31) / 32;
+	for (int b = 0; b < nb; b++) {
+		const int col0 = b * 32;
+		if (col0 + 32 <= cols) {
+			quantize_32_f32_to_q8_dup(src + col0, &dst[b]);
+		} else {
+			float tmp[32] = {0};
+			memcpy(tmp, src + col0, sizeof(float) * (size_t)(cols - col0));
+			quantize_32_f32_to_q8_dup(tmp, &dst[b]);
+		}
+	}
+}
+
+/* Online FP32 -> Q8_0 activation quantizer (NEON accelerated) */
+static void quantize_f32_to_q8_0(const float* __restrict__ src, block_q8_0* __restrict__ dst,
+				 int cols)
+{
+	const int nb = (cols + 31) / 32;
+	for (int b = 0; b < nb; b++) {
+		const int col0 = b * 32;
+#if defined(__aarch64__)
+		if (col0 + 32 <= cols) {
+			const float* p = src + col0;
+			float32x4_t v0 = vld1q_f32(p + 0);
+			float32x4_t v1 = vld1q_f32(p + 4);
+			float32x4_t v2 = vld1q_f32(p + 8);
+			float32x4_t v3 = vld1q_f32(p + 12);
+			float32x4_t v4 = vld1q_f32(p + 16);
+			float32x4_t v5 = vld1q_f32(p + 20);
+			float32x4_t v6 = vld1q_f32(p + 24);
+			float32x4_t v7 = vld1q_f32(p + 28);
+
+			float32x4_t m0 = vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1));
+			float32x4_t m1 = vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3));
+			float32x4_t m2 = vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5));
+			float32x4_t m3 = vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7));
+			float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+
+			const float d = amax / 127.0f;
+			const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+			dst[b].d = d;
+
+			int16x8_t q01 =
+				vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v0, id))),
+					     vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v1, id))));
+			int16x8_t q23 =
+				vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v2, id))),
+					     vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v3, id))));
+			int16x8_t q45 =
+				vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v4, id))),
+					     vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v5, id))));
+			int16x8_t q67 =
+				vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v6, id))),
+					     vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v7, id))));
+
+			vst1q_s8(dst[b].qs + 0, vcombine_s8(vqmovn_s16(q01), vqmovn_s16(q23)));
+			vst1q_s8(dst[b].qs + 16, vcombine_s8(vqmovn_s16(q45), vqmovn_s16(q67)));
+			continue;
+		}
+#endif
+		const int lim = (col0 + 32 <= cols) ? 32 : (cols - col0);
+		float amax = 0.0f;
+		for (int i = 0; i < lim; i++) {
+			float av = fabsf(src[col0 + i]);
+			if (av > amax) {
+				amax = av;
+			}
+		}
+		const float d = amax / 127.0f;
+		const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+		dst[b].d = d;
+		for (int i = 0; i < lim; i++) {
+			int xi = (int)lrintf(src[col0 + i] * id);
+			if (xi > 127) {
+				xi = 127;
+			} else if (xi < -127) {
+				xi = -127;
+			}
+			dst[b].qs[i] = (int8_t)xi;
+		}
+		for (int i = lim; i < 32; i++) {
+			dst[b].qs[i] = 0;
+		}
+	}
+}
+
+/* Pack one token pair (2*tp, 2*tp+1) into I8MM-ready block_q8_pair row */
+static void quantize_pair_to_q8_pair(const float* __restrict__ src, block_q8_pair* __restrict__ dst,
+				     int B, int cols, int tp)
+{
+	const int nb = (cols + 31) / 32;
+	const int t0 = tp * 2;
+	const int t1 = t0 + 1;
+	block_q8_0 tmp0[512];
+	block_q8_0 tmp1[512];
+	block_q8_0* q0 = (nb <= 512) ? tmp0 : (block_q8_0*)malloc(sizeof(block_q8_0) * nb);
+	block_q8_0* q1 = (nb <= 512) ? tmp1 : (block_q8_0*)malloc(sizeof(block_q8_0) * nb);
+
+	quantize_f32_to_q8_0(src + (size_t)t0 * cols, q0, cols);
+	if (t1 < B) {
+		quantize_f32_to_q8_0(src + (size_t)t1 * cols, q1, cols);
+	}
+	block_q8_pair* out = dst + (size_t)tp * nb;
+	for (int b = 0; b < nb; b++) {
+		out[b].d0 = q0[b].d;
+		memcpy(out[b].qs + 0, q0[b].qs + 0, 8);
+		memcpy(out[b].qs + 16, q0[b].qs + 8, 8);
+		memcpy(out[b].qs + 32, q0[b].qs + 16, 8);
+		memcpy(out[b].qs + 48, q0[b].qs + 24, 8);
+		if (t1 < B) {
+			out[b].d1 = q1[b].d;
+			memcpy(out[b].qs + 8, q1[b].qs + 0, 8);
+			memcpy(out[b].qs + 24, q1[b].qs + 8, 8);
+			memcpy(out[b].qs + 40, q1[b].qs + 16, 8);
+			memcpy(out[b].qs + 56, q1[b].qs + 24, 8);
+		} else {
+			out[b].d1 = 0.0f;
+			memset(out[b].qs + 8, 0, 8);
+			memset(out[b].qs + 24, 0, 8);
+			memset(out[b].qs + 40, 0, 8);
+			memset(out[b].qs + 56, 0, 8);
+		}
+	}
+
+	if (nb > 512) {
+		free(q0);
+		free(q1);
+	}
+}
+
+typedef struct {
+	const float* src;
+	float* norm_dst; /* Optional: if non-NULL, apply RMSNorm before quantizing */
+	const float* norm_w;
+	float eps;
+	block_q8_pair* dst;
+	int B;
+	int cols;
+} batch_quant_ctx;
+
+static void rmsnorm_f32(float* __restrict__ dst, const float* __restrict__ src,
+			const float* __restrict__ w, int n, float eps);
+
+static void batch_quant_worker(void* arg, int s, int e, int tid)
+{
+	(void)tid;
+	batch_quant_ctx* c = (batch_quant_ctx*)arg;
+	for (int tp = s; tp < e; tp++) {
+		if (c->norm_dst != NULL) {
+			const int t0 = tp * 2;
+			const int t1 = t0 + 1;
+			rmsnorm_f32(c->norm_dst + (size_t)t0 * c->cols,
+				    c->src + (size_t)t0 * c->cols, c->norm_w, c->cols, c->eps);
+			if (t1 < c->B) {
+				rmsnorm_f32(c->norm_dst + (size_t)t1 * c->cols,
+					    c->src + (size_t)t1 * c->cols, c->norm_w, c->cols,
+					    c->eps);
+			}
+			quantize_pair_to_q8_pair(c->norm_dst, c->dst, c->B, c->cols, tp);
+		} else {
+			quantize_pair_to_q8_pair(c->src, c->dst, c->B, c->cols, tp);
+		}
+	}
+}
+
+static void quantize_f32_batch_parallel(thread_pool* pl, const float* src, float* norm_dst,
+					const float* norm_w, float eps, block_q8_pair* dst, int B,
+					int cols, int nt)
+{
+	const int npairs = (B + 1) / 2;
+	batch_quant_ctx ctx = {src, norm_dst, norm_w, eps, dst, B, cols};
+	pool_dispatch(pl, batch_quant_worker, &ctx, npairs, 1, nt);
+}
+
+/* Compute dot product of 4 rows (1 quad) of q4_matrix with pre-duplicated block_q8_dup x (2x unrolled) */
+static inline void q4_quad_dot_q8(const uint8_t* __restrict__ p, const q_fp16_t* __restrict__ dp,
+				  const block_q8_dup* __restrict__ x, int nb, float out4[4])
+{
+#if HAVE_NEON_DOTPROD
+	const uint8x16_t m4b = vdupq_n_u8(0x0F);
+	const int8x16_t s8 = vdupq_n_s8(8);
+	float32x4_t acc0 = vdupq_n_f32(0.0f);
+	float32x4_t acc1 = vdupq_n_f32(0.0f);
+
+	int b = 0;
+	for (; b + 1 < nb; b += 2) {
+		int8x16_t x0 = vld1q_s8(x[b].qs + 0);
+		int8x16_t x1 = vld1q_s8(x[b].qs + 16);
+		int8x16_t x2 = vld1q_s8(x[b].qs + 32);
+		int8x16_t x3 = vld1q_s8(x[b].qs + 48);
+
+		uint8x16_t v0 = vld1q_u8(p + 0);
+		uint8x16_t v1 = vld1q_u8(p + 16);
+		uint8x16_t v2 = vld1q_u8(p + 32);
+		uint8x16_t v3 = vld1q_u8(p + 48);
+
+		int32x4_t p01 = vdupq_n_s32(0);
+		p01 = vdotq_s32(p01, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v0, m4b)), s8), x0);
+		p01 = vdotq_s32(p01, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v0, 4)), s8), x2);
+		p01 = vdotq_s32(p01, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v1, m4b)), s8), x1);
+		p01 = vdotq_s32(p01, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v1, 4)), s8), x3);
+
+		int32x4_t p23 = vdupq_n_s32(0);
+		p23 = vdotq_s32(p23, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v2, m4b)), s8), x0);
+		p23 = vdotq_s32(p23, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v2, 4)), s8), x2);
+		p23 = vdotq_s32(p23, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v3, m4b)), s8), x1);
+		p23 = vdotq_s32(p23, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v3, 4)), s8), x3);
+
+		int32x4_t sums0 = vpaddq_s32(p01, p23);
+#if HAVE_NATIVE_FP16
+		float32x4_t wd0 = vcvt_f32_f16(vld1_f16(dp));
+#else
+		float32x4_t wd0 = vld1q_f32(dp);
+#endif
+		acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(sums0), vmulq_n_f32(wd0, x[b].d));
+
+		/* Block b + 1 */
+		int8x16_t y0 = vld1q_s8(x[b + 1].qs + 0);
+		int8x16_t y1 = vld1q_s8(x[b + 1].qs + 16);
+		int8x16_t y2 = vld1q_s8(x[b + 1].qs + 32);
+		int8x16_t y3 = vld1q_s8(x[b + 1].qs + 48);
+
+		uint8x16_t u0 = vld1q_u8(p + 64);
+		uint8x16_t u1 = vld1q_u8(p + 80);
+		uint8x16_t u2 = vld1q_u8(p + 96);
+		uint8x16_t u3 = vld1q_u8(p + 112);
+
+		int32x4_t q01 = vdupq_n_s32(0);
+		q01 = vdotq_s32(q01, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(u0, m4b)), s8), y0);
+		q01 = vdotq_s32(q01, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(u0, 4)), s8), y2);
+		q01 = vdotq_s32(q01, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(u1, m4b)), s8), y1);
+		q01 = vdotq_s32(q01, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(u1, 4)), s8), y3);
+
+		int32x4_t q23 = vdupq_n_s32(0);
+		q23 = vdotq_s32(q23, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(u2, m4b)), s8), y0);
+		q23 = vdotq_s32(q23, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(u2, 4)), s8), y2);
+		q23 = vdotq_s32(q23, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(u3, m4b)), s8), y1);
+		q23 = vdotq_s32(q23, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(u3, 4)), s8), y3);
+
+		int32x4_t sums1 = vpaddq_s32(q01, q23);
+#if HAVE_NATIVE_FP16
+		float32x4_t wd1 = vcvt_f32_f16(vld1_f16(dp + 4));
+#else
+		float32x4_t wd1 = vld1q_f32(dp + 4);
+#endif
+		acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(sums1), vmulq_n_f32(wd1, x[b + 1].d));
+
+		p += 128;
+		dp += 8;
+	}
+	for (; b < nb; b++) {
+		int8x16_t x0 = vld1q_s8(x[b].qs + 0);
+		int8x16_t x1 = vld1q_s8(x[b].qs + 16);
+		int8x16_t x2 = vld1q_s8(x[b].qs + 32);
+		int8x16_t x3 = vld1q_s8(x[b].qs + 48);
+
+		uint8x16_t v0 = vld1q_u8(p + 0);
+		uint8x16_t v1 = vld1q_u8(p + 16);
+		uint8x16_t v2 = vld1q_u8(p + 32);
+		uint8x16_t v3 = vld1q_u8(p + 48);
+		p += 64;
+
+		int32x4_t p01 = vdupq_n_s32(0);
+		p01 = vdotq_s32(p01, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v0, m4b)), s8), x0);
+		p01 = vdotq_s32(p01, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v0, 4)), s8), x2);
+		p01 = vdotq_s32(p01, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v1, m4b)), s8), x1);
+		p01 = vdotq_s32(p01, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v1, 4)), s8), x3);
+
+		int32x4_t p23 = vdupq_n_s32(0);
+		p23 = vdotq_s32(p23, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v2, m4b)), s8), x0);
+		p23 = vdotq_s32(p23, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v2, 4)), s8), x2);
+		p23 = vdotq_s32(p23, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v3, m4b)), s8), x1);
+		p23 = vdotq_s32(p23, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v3, 4)), s8), x3);
+
+		int32x4_t sums = vpaddq_s32(p01, p23);
+#if HAVE_NATIVE_FP16
+		float32x4_t wd = vcvt_f32_f16(vld1_f16(dp));
+#else
+		float32x4_t wd = vld1q_f32(dp);
+#endif
+		dp += 4;
+		acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(sums), vmulq_n_f32(wd, x[b].d));
+	}
+	vst1q_f32(out4, vaddq_f32(acc0, acc1));
+#else
+	float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	for (int b = 0; b < nb; b++) {
+		const int8_t* x0 = x[b].qs + 0;
+		const int8_t* x1 = x[b].qs + 16;
+		const int8_t* x2 = x[b].qs + 32;
+		const int8_t* x3 = x[b].qs + 48;
+		int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+		for (int i = 0; i < 8; i++) {
+			uint8_t b0 = p[0 + i], b1 = p[8 + i], b2 = p[16 + i], b3 = p[24 + i];
+			uint8_t b4 = p[32 + i], b5 = p[40 + i], b6 = p[48 + i], b7 = p[56 + i];
+			s0 += ((int)(b0 & 0xF) - 8) * x0[i] + ((int)(b0 >> 4) - 8) * x2[i]
+			      + ((int)(b2 & 0xF) - 8) * x1[i] + ((int)(b2 >> 4) - 8) * x3[i];
+			s1 += ((int)(b1 & 0xF) - 8) * x0[i] + ((int)(b1 >> 4) - 8) * x2[i]
+			      + ((int)(b3 & 0xF) - 8) * x1[i] + ((int)(b3 >> 4) - 8) * x3[i];
+			s2 += ((int)(b4 & 0xF) - 8) * x0[i] + ((int)(b4 >> 4) - 8) * x2[i]
+			      + ((int)(b6 & 0xF) - 8) * x1[i] + ((int)(b6 >> 4) - 8) * x3[i];
+			s3 += ((int)(b5 & 0xF) - 8) * x0[i] + ((int)(b5 >> 4) - 8) * x2[i]
+			      + ((int)(b7 & 0xF) - 8) * x1[i] + ((int)(b7 >> 4) - 8) * x3[i];
+		}
+		const float xd = x[b].d;
+		acc[0] += (float)s0 * ((float)dp[0] * xd);
+		acc[1] += (float)s1 * ((float)dp[1] * xd);
+		acc[2] += (float)s2 * ((float)dp[2] * xd);
+		acc[3] += (float)s3 * ((float)dp[3] * xd);
+		p += 64;
+		dp += 4;
+	}
+	out4[0] = acc[0];
+	out4[1] = acc[1];
+	out4[2] = acc[2];
+	out4[3] = acc[3];
+#endif
+}
+
+/* Dual-matrix Q4 dot product: computes up_proj AND gate_proj in ONE pass over x! */
+static inline void
+q4_quad_dot_q8_dual(const uint8_t* __restrict__ pu, const q_fp16_t* __restrict__ du,
+		    const uint8_t* __restrict__ pg, const q_fp16_t* __restrict__ dg,
+		    const block_q8_dup* __restrict__ x, int nb, float u4[4], float g4[4])
+{
+#if HAVE_NEON_DOTPROD
+	const uint8x16_t m4b = vdupq_n_u8(0x0F);
+	const int8x16_t s8 = vdupq_n_s8(8);
+	float32x4_t acc_u = vdupq_n_f32(0.0f);
+	float32x4_t acc_g = vdupq_n_f32(0.0f);
+
+	for (int b = 0; b < nb; b++) {
+		int8x16_t x0 = vld1q_s8(x[b].qs + 0);
+		int8x16_t x1 = vld1q_s8(x[b].qs + 16);
+		int8x16_t x2 = vld1q_s8(x[b].qs + 32);
+		int8x16_t x3 = vld1q_s8(x[b].qs + 48);
+		const float xd = x[b].d;
+
+		uint8x16_t u0 = vld1q_u8(pu + 0);
+		uint8x16_t u1 = vld1q_u8(pu + 16);
+		uint8x16_t u2 = vld1q_u8(pu + 32);
+		uint8x16_t u3 = vld1q_u8(pu + 48);
+		pu += 64;
+
+		int32x4_t up01 = vdupq_n_s32(0);
+		up01 = vdotq_s32(up01, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(u0, m4b)), s8), x0);
+		up01 = vdotq_s32(up01, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(u0, 4)), s8), x2);
+		up01 = vdotq_s32(up01, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(u1, m4b)), s8), x1);
+		up01 = vdotq_s32(up01, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(u1, 4)), s8), x3);
+
+		int32x4_t up23 = vdupq_n_s32(0);
+		up23 = vdotq_s32(up23, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(u2, m4b)), s8), x0);
+		up23 = vdotq_s32(up23, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(u2, 4)), s8), x2);
+		up23 = vdotq_s32(up23, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(u3, m4b)), s8), x1);
+		up23 = vdotq_s32(up23, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(u3, 4)), s8), x3);
+
+		uint8x16_t g0 = vld1q_u8(pg + 0);
+		uint8x16_t g1 = vld1q_u8(pg + 16);
+		uint8x16_t g2 = vld1q_u8(pg + 32);
+		uint8x16_t g3 = vld1q_u8(pg + 48);
+		pg += 64;
+
+		int32x4_t gp01 = vdupq_n_s32(0);
+		gp01 = vdotq_s32(gp01, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(g0, m4b)), s8), x0);
+		gp01 = vdotq_s32(gp01, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(g0, 4)), s8), x2);
+		gp01 = vdotq_s32(gp01, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(g1, m4b)), s8), x1);
+		gp01 = vdotq_s32(gp01, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(g1, 4)), s8), x3);
+
+		int32x4_t gp23 = vdupq_n_s32(0);
+		gp23 = vdotq_s32(gp23, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(g2, m4b)), s8), x0);
+		gp23 = vdotq_s32(gp23, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(g2, 4)), s8), x2);
+		gp23 = vdotq_s32(gp23, vsubq_s8(vreinterpretq_s8_u8(vandq_u8(g3, m4b)), s8), x1);
+		gp23 = vdotq_s32(gp23, vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(g3, 4)), s8), x3);
+
+#if HAVE_NATIVE_FP16
+		float32x4_t wdu = vcvt_f32_f16(vld1_f16(du));
+		float32x4_t wdg = vcvt_f32_f16(vld1_f16(dg));
+#else
+		float32x4_t wdu = vld1q_f32(du);
+		float32x4_t wdg = vld1q_f32(dg);
+#endif
+		du += 4;
+		dg += 4;
+
+		acc_u = vfmaq_f32(acc_u, vcvtq_f32_s32(vpaddq_s32(up01, up23)),
+				  vmulq_n_f32(wdu, xd));
+		acc_g = vfmaq_f32(acc_g, vcvtq_f32_s32(vpaddq_s32(gp01, gp23)),
+				  vmulq_n_f32(wdg, xd));
+	}
+	vst1q_f32(u4, acc_u);
+	vst1q_f32(g4, acc_g);
+#else
+	q4_quad_dot_q8(pu, du, x, nb, u4);
+	q4_quad_dot_q8(pg, dg, x, nb, g4);
+#endif
+}
+
+static inline void store_quad_f32(float* dst, int r, int rows, const float v[4], int accum)
+{
+	if (r + 4 <= rows) {
+		if (accum) {
+			dst[r + 0] += v[0];
+			dst[r + 1] += v[1];
+			dst[r + 2] += v[2];
+			dst[r + 3] += v[3];
+		} else {
+			memcpy(dst + r, v, 4 * sizeof(float));
+		}
+	} else {
+		for (int k = 0; k < rows - r; k++) {
+			if (accum) {
+				dst[r + k] += v[k];
+			} else {
+				dst[r + k] = v[k];
+			}
+		}
+	}
+}
+
+/* Decode: Fused QKV GEMV (1 thread pool dispatch for Q, K, and V) */
+typedef struct {
+	const q4_matrix* wq;
+	const q4_matrix* wk;
+	const q4_matrix* wv;
+	const block_q8_dup* x;
+	float* out_q;
+	float* out_k;
+	float* out_v;
+} gemv_qkv_ctx;
+
+static void gemv_qkv_worker(void* arg, int s, int e, int tid)
+{
+	(void)tid;
+	gemv_qkv_ctx* c = (gemv_qkv_ctx*)arg;
+	const int nq = c->wq->n_quads;
+	const int nk = c->wk->n_quads;
+	const int nb = c->wq->nb;
+
+	for (int idx = s; idx < e; idx++) {
+		float v[4];
+		if (idx < nq) {
+			const int q = idx;
+			q4_quad_dot_q8(c->wq->qs + (size_t)q * nb * 64,
+				       c->wq->ds + (size_t)q * nb * 4, c->x, nb, v);
+			store_quad_f32(c->out_q, q * 4, c->wq->rows, v, 0);
+		} else if (idx < nq + nk) {
+			const int q = idx - nq;
+			q4_quad_dot_q8(c->wk->qs + (size_t)q * nb * 64,
+				       c->wk->ds + (size_t)q * nb * 4, c->x, nb, v);
+			store_quad_f32(c->out_k, q * 4, c->wk->rows, v, 0);
+		} else {
+			const int q = idx - nq - nk;
+			q4_quad_dot_q8(c->wv->qs + (size_t)q * nb * 64,
+				       c->wv->ds + (size_t)q * nb * 4, c->x, nb, v);
+			store_quad_f32(c->out_v, q * 4, c->wv->rows, v, 0);
+		}
+	}
+}
+
+/* Decode: Single Q4 GEMV with optional residual accumulation */
+typedef struct {
+	const q4_matrix* w;
+	const block_q8_dup* x;
+	float* out;
+	int accum;
+} gemv_q4_ctx;
+
+static void gemv_q4_worker(void* arg, int q0, int q1, int tid)
+{
+	(void)tid;
+	gemv_q4_ctx* c = (gemv_q4_ctx*)arg;
+	const q4_matrix* w = c->w;
+	const int nb = w->nb;
+	const int rows = w->rows;
+	const int accum = c->accum;
+
+	for (int q = q0; q < q1; q++) {
+		float v[4];
+		q4_quad_dot_q8(w->qs + (size_t)q * nb * 64, w->ds + (size_t)q * nb * 4, c->x, nb,
+			       v);
+		store_quad_f32(c->out, q * 4, rows, v, accum);
+	}
+}
+
+/* Decode: Fused Dual-Read Up + Gate + SwiGLU + Online Q8_dup Quantization (per 32-elem block!) */
+typedef struct {
+	const q4_matrix* w_up;
+	const q4_matrix* w_gate;
+	const block_q8_dup* x;
+	block_q8_dup* out_q8;
+} gemv_swiglu_quant_ctx;
+
+static void gemv_swiglu_quant_worker(void* arg, int b0, int b1, int tid)
+{
+	(void)tid;
+	gemv_swiglu_quant_ctx* c = (gemv_swiglu_quant_ctx*)arg;
+	const q4_matrix* wu = c->w_up;
+	const q4_matrix* wg = c->w_gate;
+	const int nb = wu->nb;
+	const int rows = wu->rows;
+	const int n_quads = wu->n_quads;
+
+	for (int blk = b0; blk < b1; blk++) {
+		float tmp[32];
+		const int q_base = blk * 8;
+		for (int jq = 0; jq < 8; jq++) {
+			const int q = q_base + jq;
+			if (q < n_quads) {
+				float u[4], g[4];
+				q4_quad_dot_q8_dual(wu->qs + (size_t)q * nb * 64,
+						    wu->ds + (size_t)q * nb * 4,
+						    wg->qs + (size_t)q * nb * 64,
+						    wg->ds + (size_t)q * nb * 4, c->x, nb, u, g);
+				const int r = q * 4;
+				for (int k = 0; k < 4; k++) {
+					tmp[jq * 4 + k] =
+						(r + k < rows) ? (u[k] * swish(g[k])) : 0.0f;
+				}
+			} else {
+				tmp[jq * 4 + 0] = 0.0f;
+				tmp[jq * 4 + 1] = 0.0f;
+				tmp[jq * 4 + 2] = 0.0f;
+				tmp[jq * 4 + 3] = 0.0f;
+			}
+		}
+		quantize_32_f32_to_q8_dup(tmp, &c->out_q8[blk]);
+	}
+}
+
+/* Decode: Q8_0 x Q8_0 GEMV for LM Head (2x block unrolled) */
+typedef struct {
+	const q8_matrix* w;
+	const block_q8_0* x;
+	float* out;
+} gemv_q8_ctx;
+
+static void gemv_q8_worker(void* arg, int q0, int q1, int tid)
+{
+	(void)tid;
+	gemv_q8_ctx* c = (gemv_q8_ctx*)arg;
+	const q8_matrix* w = c->w;
+	const block_q8_0* x = c->x;
+	const int nb = w->nb;
+	const int rows = w->rows;
+
+	for (int q = q0; q < q1; q++) {
+		const int8_t* p = w->qs + (size_t)q * nb * 128;
+		const q_fp16_t* dp = w->ds + (size_t)q * nb * 4;
+		float v[4];
+#if HAVE_NEON_DOTPROD
+		float32x4_t acc0 = vdupq_n_f32(0.0f);
+		float32x4_t acc1 = vdupq_n_f32(0.0f);
+		int b = 0;
+		for (; b + 1 < nb; b += 2) {
+			int8x16_t x0 = vld1q_s8(x[b].qs + 0);
+			int8x16_t x1 = vld1q_s8(x[b].qs + 16);
+
+			int32x4_t p0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(p + 0), x0),
+						 vld1q_s8(p + 16), x1);
+			int32x4_t p1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(p + 32), x0),
+						 vld1q_s8(p + 48), x1);
+			int32x4_t p2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(p + 64), x0),
+						 vld1q_s8(p + 80), x1);
+			int32x4_t p3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(p + 96), x0),
+						 vld1q_s8(p + 112), x1);
+
+			int32x4_t sums0 = vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3));
+#if HAVE_NATIVE_FP16
+			float32x4_t wd0 = vcvt_f32_f16(vld1_f16(dp));
+#else
+			float32x4_t wd0 = vld1q_f32(dp);
+#endif
+			acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(sums0), vmulq_n_f32(wd0, x[b].d));
+
+			int8x16_t y0 = vld1q_s8(x[b + 1].qs + 0);
+			int8x16_t y1 = vld1q_s8(x[b + 1].qs + 16);
+
+			int32x4_t q0v = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(p + 128), y0),
+						  vld1q_s8(p + 144), y1);
+			int32x4_t q1v = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(p + 160), y0),
+						  vld1q_s8(p + 176), y1);
+			int32x4_t q2v = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(p + 192), y0),
+						  vld1q_s8(p + 208), y1);
+			int32x4_t q3v = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(p + 224), y0),
+						  vld1q_s8(p + 240), y1);
+
+			int32x4_t sums1 = vpaddq_s32(vpaddq_s32(q0v, q1v), vpaddq_s32(q2v, q3v));
+#if HAVE_NATIVE_FP16
+			float32x4_t wd1 = vcvt_f32_f16(vld1_f16(dp + 4));
+#else
+			float32x4_t wd1 = vld1q_f32(dp + 4);
+#endif
+			acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(sums1), vmulq_n_f32(wd1, x[b + 1].d));
+
+			p += 256;
+			dp += 8;
+		}
+		for (; b < nb; b++) {
+			int8x16_t x0 = vld1q_s8(x[b].qs + 0);
+			int8x16_t x1 = vld1q_s8(x[b].qs + 16);
+
+			int32x4_t p0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(p + 0), x0),
+						 vld1q_s8(p + 16), x1);
+			int32x4_t p1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(p + 32), x0),
+						 vld1q_s8(p + 48), x1);
+			int32x4_t p2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(p + 64), x0),
+						 vld1q_s8(p + 80), x1);
+			int32x4_t p3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(p + 96), x0),
+						 vld1q_s8(p + 112), x1);
+			p += 128;
+
+			int32x4_t sums = vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3));
+#if HAVE_NATIVE_FP16
+			float32x4_t wd = vcvt_f32_f16(vld1_f16(dp));
+#else
+			float32x4_t wd = vld1q_f32(dp);
+#endif
+			dp += 4;
+			acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(sums), vmulq_n_f32(wd, x[b].d));
+		}
+		vst1q_f32(v, vaddq_f32(acc0, acc1));
+#else
+		v[0] = v[1] = v[2] = v[3] = 0.0f;
+		for (int b = 0; b < nb; b++) {
+			const int8_t* xq = x[b].qs;
+			const float xd = x[b].d;
+			for (int k = 0; k < 4; k++) {
+				int s = 0;
+				const int8_t* rp = p + k * 32;
+				for (int i = 0; i < 32; i++) {
+					s += (int)rp[i] * (int)xq[i];
+				}
+				v[k] += (float)s * ((float)dp[k] * xd);
+			}
+			p += 128;
+			dp += 4;
+		}
+#endif
+		store_quad_f32(c->out, q * 4, rows, v, 0);
+	}
+}
+
+/*
+ * Batched Prefill GEMM: computes 4 weight rows (1 quad) x B tokens
+ * Writes to tile_out[t][0..3] for t in [0, B).
+ * Uses ARMv8.6 I8MM (vmmlaq_s32) 4x8 microkernel when available!
+ */
+static void q4_quad_gemm_q8_pairs(const uint8_t* __restrict__ p_base,
+				  const q_fp16_t* __restrict__ dp_base,
+				  const block_q8_pair* __restrict__ xp, int nb, int B,
+				  float tile_out[][4])
+{
+	const int npairs = (B + 1) / 2;
+
+#if HAVE_NEON_I8MM
+	const uint8x16_t m4b = vdupq_n_u8(0x0F);
+	const int8x16_t s8 = vdupq_n_s8(8);
+
+	int tp = 0;
+	/* Process 4 token pairs (8 tokens) per pass over weight quad */
+	for (; tp + 3 < npairs; tp += 4) {
+		const block_q8_pair* xp0 = xp + (size_t)(tp + 0) * nb;
+		const block_q8_pair* xp1 = xp + (size_t)(tp + 1) * nb;
+		const block_q8_pair* xp2 = xp + (size_t)(tp + 2) * nb;
+		const block_q8_pair* xp3 = xp + (size_t)(tp + 3) * nb;
+		const uint8_t* p = p_base;
+		const q_fp16_t* dp = dp_base;
+
+		float32x4_t f00 = vdupq_n_f32(0.0f), f10 = vdupq_n_f32(0.0f);
+		float32x4_t f01 = vdupq_n_f32(0.0f), f11 = vdupq_n_f32(0.0f);
+		float32x4_t f02 = vdupq_n_f32(0.0f), f12 = vdupq_n_f32(0.0f);
+		float32x4_t f03 = vdupq_n_f32(0.0f), f13 = vdupq_n_f32(0.0f);
+
+		for (int b = 0; b < nb; b++) {
+			uint8x16_t v0 = vld1q_u8(p + 0);
+			uint8x16_t v1 = vld1q_u8(p + 16);
+			uint8x16_t v2 = vld1q_u8(p + 32);
+			uint8x16_t v3 = vld1q_u8(p + 48);
+			p += 64;
+
+			int8x16_t w00 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v0, m4b)), s8);
+			int8x16_t w02 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v0, 4)), s8);
+			int8x16_t w01 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v1, m4b)), s8);
+			int8x16_t w03 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v1, 4)), s8);
+
+			int8x16_t w10 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v2, m4b)), s8);
+			int8x16_t w12 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v2, 4)), s8);
+			int8x16_t w11 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v3, m4b)), s8);
+			int8x16_t w13 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v3, 4)), s8);
+
+#if HAVE_NATIVE_FP16
+			float32x4_t wd = vcvt_f32_f16(vld1_f16(dp));
+#else
+			float32x4_t wd = vld1q_f32(dp);
+#endif
+			dp += 4;
+			float32x4_t wd01 = vzip1q_f32(wd, wd);
+			float32x4_t wd23 = vzip2q_f32(wd, wd);
+
+#define I8MM_PAIR(xptr, fa, fb)                                                                    \
+	do {                                                                                       \
+		int8x16_t x0 = vld1q_s8((xptr)[b].qs + 0);                                         \
+		int8x16_t x1 = vld1q_s8((xptr)[b].qs + 16);                                        \
+		int8x16_t x2 = vld1q_s8((xptr)[b].qs + 32);                                        \
+		int8x16_t x3 = vld1q_s8((xptr)[b].qs + 48);                                        \
+		int32x4_t ia = vdupq_n_s32(0);                                                     \
+		ia = vmmlaq_s32(ia, w00, x0);                                                      \
+		ia = vmmlaq_s32(ia, w01, x1);                                                      \
+		ia = vmmlaq_s32(ia, w02, x2);                                                      \
+		ia = vmmlaq_s32(ia, w03, x3);                                                      \
+		int32x4_t ib = vdupq_n_s32(0);                                                     \
+		ib = vmmlaq_s32(ib, w10, x0);                                                      \
+		ib = vmmlaq_s32(ib, w11, x1);                                                      \
+		ib = vmmlaq_s32(ib, w12, x2);                                                      \
+		ib = vmmlaq_s32(ib, w13, x3);                                                      \
+		float32x4_t xdv = {(xptr)[b].d0, (xptr)[b].d1, (xptr)[b].d0, (xptr)[b].d1};        \
+		fa = vfmaq_f32(fa, vcvtq_f32_s32(ia), vmulq_f32(wd01, xdv));                       \
+		fb = vfmaq_f32(fb, vcvtq_f32_s32(ib), vmulq_f32(wd23, xdv));                       \
+	} while (0)
+
+			I8MM_PAIR(xp0, f00, f10);
+			I8MM_PAIR(xp1, f01, f11);
+			I8MM_PAIR(xp2, f02, f12);
+			I8MM_PAIR(xp3, f03, f13);
+		}
+
+		const int t = tp * 2;
+		vst1q_f32(tile_out[t + 0], vuzp1q_f32(f00, f10));
+		vst1q_f32(tile_out[t + 1], vuzp2q_f32(f00, f10));
+		vst1q_f32(tile_out[t + 2], vuzp1q_f32(f01, f11));
+		vst1q_f32(tile_out[t + 3], vuzp2q_f32(f01, f11));
+		vst1q_f32(tile_out[t + 4], vuzp1q_f32(f02, f12));
+		vst1q_f32(tile_out[t + 5], vuzp2q_f32(f02, f12));
+		vst1q_f32(tile_out[t + 6], vuzp1q_f32(f03, f13));
+		if (t + 7 < B) {
+			vst1q_f32(tile_out[t + 7], vuzp2q_f32(f03, f13));
+		}
+	}
+
+	/* Remaining 1..3 pairs (2..6 tokens) in one pass over weight quad */
+	if (tp < npairs) {
+		const int rem = npairs - tp;
+		const block_q8_pair* xp0 = xp + (size_t)(tp + 0) * nb;
+		const block_q8_pair* xp1 = (rem > 1) ? (xp + (size_t)(tp + 1) * nb) : xp0;
+		const block_q8_pair* xp2 = (rem > 2) ? (xp + (size_t)(tp + 2) * nb) : xp0;
+		const uint8_t* p = p_base;
+		const q_fp16_t* dp = dp_base;
+
+		float32x4_t f00 = vdupq_n_f32(0.0f), f10 = vdupq_n_f32(0.0f);
+		float32x4_t f01 = vdupq_n_f32(0.0f), f11 = vdupq_n_f32(0.0f);
+		float32x4_t f02 = vdupq_n_f32(0.0f), f12 = vdupq_n_f32(0.0f);
+
+		for (int b = 0; b < nb; b++) {
+			uint8x16_t v0 = vld1q_u8(p + 0);
+			uint8x16_t v1 = vld1q_u8(p + 16);
+			uint8x16_t v2 = vld1q_u8(p + 32);
+			uint8x16_t v3 = vld1q_u8(p + 48);
+			p += 64;
+
+			int8x16_t w00 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v0, m4b)), s8);
+			int8x16_t w02 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v0, 4)), s8);
+			int8x16_t w01 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v1, m4b)), s8);
+			int8x16_t w03 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v1, 4)), s8);
+
+			int8x16_t w10 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v2, m4b)), s8);
+			int8x16_t w12 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v2, 4)), s8);
+			int8x16_t w11 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v3, m4b)), s8);
+			int8x16_t w13 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v3, 4)), s8);
+
+#if HAVE_NATIVE_FP16
+			float32x4_t wd = vcvt_f32_f16(vld1_f16(dp));
+#else
+			float32x4_t wd = vld1q_f32(dp);
+#endif
+			dp += 4;
+			float32x4_t wd01 = vzip1q_f32(wd, wd);
+			float32x4_t wd23 = vzip2q_f32(wd, wd);
+
+			I8MM_PAIR(xp0, f00, f10);
+			if (rem > 1) {
+				I8MM_PAIR(xp1, f01, f11);
+			}
+			if (rem > 2) {
+				I8MM_PAIR(xp2, f02, f12);
+			}
+		}
+
+		const int t = tp * 2;
+		vst1q_f32(tile_out[t + 0], vuzp1q_f32(f00, f10));
+		if (t + 1 < B) {
+			vst1q_f32(tile_out[t + 1], vuzp2q_f32(f00, f10));
+		}
+		if (rem > 1) {
+			vst1q_f32(tile_out[t + 2], vuzp1q_f32(f01, f11));
+			if (t + 3 < B) {
+				vst1q_f32(tile_out[t + 3], vuzp2q_f32(f01, f11));
+			}
+		}
+		if (rem > 2) {
+			vst1q_f32(tile_out[t + 4], vuzp1q_f32(f02, f12));
+			if (t + 5 < B) {
+				vst1q_f32(tile_out[t + 5], vuzp2q_f32(f02, f12));
+			}
+		}
+	}
+#undef I8MM_PAIR
+#else
+	/* Portable fallback: unpack each token from block_q8_pair into block_q8_dup */
+	block_q8_dup tmp0[512], tmp1[512];
+	block_q8_dup* q0 = (nb <= 512) ? tmp0 : (block_q8_dup*)malloc(sizeof(block_q8_dup) * nb);
+	block_q8_dup* q1 = (nb <= 512) ? tmp1 : (block_q8_dup*)malloc(sizeof(block_q8_dup) * nb);
+	for (int tp = 0; tp < npairs; tp++) {
+		const block_q8_pair* xpr = xp + (size_t)tp * nb;
+		const int t0 = tp * 2;
+		const int t1 = t0 + 1;
+		for (int b = 0; b < nb; b++) {
+			q0[b].d = xpr[b].d0;
+			for (int c = 0; c < 4; c++) {
+				memcpy(q0[b].qs + c * 16, xpr[b].qs + c * 16, 8);
+				memcpy(q0[b].qs + c * 16 + 8, xpr[b].qs + c * 16, 8);
+			}
+			if (t1 < B) {
+				q1[b].d = xpr[b].d1;
+				for (int c = 0; c < 4; c++) {
+					memcpy(q1[b].qs + c * 16, xpr[b].qs + c * 16 + 8, 8);
+					memcpy(q1[b].qs + c * 16 + 8, xpr[b].qs + c * 16 + 8, 8);
+				}
+			}
+		}
+		q4_quad_dot_q8(p_base, dp_base, q0, nb, tile_out[t0]);
+		if (t1 < B) {
+			q4_quad_dot_q8(p_base, dp_base, q1, nb, tile_out[t1]);
+		}
+	}
+	if (nb > 512) {
+		free(q0);
+		free(q1);
+	}
+#endif
+}
+
+/* Prefill: Fused QKV GEMM */
+typedef struct {
+	const q4_matrix* wq;
+	const q4_matrix* wk;
+	const q4_matrix* wv;
+	const block_q8_pair* xp;
+	float* out_q;
+	float* out_k;
+	float* out_v;
+	int B;
+} gemm_qkv_ctx;
+
+static void gemm_qkv_worker(void* arg, int s, int e, int tid)
+{
+	(void)tid;
+	gemm_qkv_ctx* c = (gemm_qkv_ctx*)arg;
+	const int nq = c->wq->n_quads;
+	const int nk = c->wk->n_quads;
+	const int nb = c->wq->nb;
+	const int B = c->B;
+	float tile[PREFILL_CHUNK][4];
+
+	for (int idx = s; idx < e; idx++) {
+		const q4_matrix* w;
+		float* out;
+		int q;
+		if (idx < nq) {
+			w = c->wq;
+			out = c->out_q;
+			q = idx;
+		} else if (idx < nq + nk) {
+			w = c->wk;
+			out = c->out_k;
+			q = idx - nq;
+		} else {
+			w = c->wv;
+			out = c->out_v;
+			q = idx - nq - nk;
+		}
+		q4_quad_gemm_q8_pairs(w->qs + (size_t)q * nb * 64, w->ds + (size_t)q * nb * 4,
+				      c->xp, nb, B, tile);
+		const int R = w->rows;
+		const int r = q * 4;
+		for (int t = 0; t < B; t++) {
+			store_quad_f32(out + (size_t)t * R, r, R, tile[t], 0);
+		}
+	}
+}
+
+/* Prefill: Single Q4 GEMM with optional residual add */
+typedef struct {
+	const q4_matrix* w;
+	const block_q8_pair* xp;
+	float* out;
+	int B;
+	int accum;
+} gemm_q4_ctx;
+
+static void gemm_q4_worker(void* arg, int q0, int q1, int tid)
+{
+	(void)tid;
+	gemm_q4_ctx* c = (gemm_q4_ctx*)arg;
+	const q4_matrix* w = c->w;
+	const int nb = w->nb;
+	const int R = w->rows;
+	const int B = c->B;
+	const int accum = c->accum;
+	float tile[PREFILL_CHUNK][4];
+
+	for (int q = q0; q < q1; q++) {
+		q4_quad_gemm_q8_pairs(w->qs + (size_t)q * nb * 64, w->ds + (size_t)q * nb * 4,
+				      c->xp, nb, B, tile);
+		const int r = q * 4;
+		for (int t = 0; t < B; t++) {
+			store_quad_f32(c->out + (size_t)t * R, r, R, tile[t], accum);
+		}
+	}
+}
+
+/* Prefill: Fused Up + Gate + SwiGLU GEMM */
+typedef struct {
+	const q4_matrix* w_up;
+	const q4_matrix* w_gate;
+	const block_q8_pair* xp;
+	float* out;
+	int B;
+} gemm_swiglu_ctx;
+
+static void gemm_swiglu_worker(void* arg, int q0, int q1, int tid)
+{
+	(void)tid;
+	gemm_swiglu_ctx* c = (gemm_swiglu_ctx*)arg;
+	const q4_matrix* wu = c->w_up;
+	const q4_matrix* wg = c->w_gate;
+	const int nb = wu->nb;
+	const int R = wu->rows;
+	const int B = c->B;
+	float u_tile[PREFILL_CHUNK][4];
+	float g_tile[PREFILL_CHUNK][4];
+
+	for (int q = q0; q < q1; q++) {
+		q4_quad_gemm_q8_pairs(wu->qs + (size_t)q * nb * 64, wu->ds + (size_t)q * nb * 4,
+				      c->xp, nb, B, u_tile);
+		q4_quad_gemm_q8_pairs(wg->qs + (size_t)q * nb * 64, wg->ds + (size_t)q * nb * 4,
+				      c->xp, nb, B, g_tile);
+		const int r = q * 4;
+		for (int t = 0; t < B; t++) {
+			float res[4];
+			res[0] = u_tile[t][0] * swish(g_tile[t][0]);
+			res[1] = u_tile[t][1] * swish(g_tile[t][1]);
+			res[2] = u_tile[t][2] * swish(g_tile[t][2]);
+			res[3] = u_tile[t][3] * swish(g_tile[t][3]);
+			store_quad_f32(c->out + (size_t)t * R, r, R, res, 0);
+		}
+	}
+}
+
+/*
+================================================================================
+                        Vector Math: RMSNorm, RoPE, Softmax
+================================================================================
+*/
+
+static void rmsnorm_f32(float* __restrict__ dst, const float* __restrict__ src,
+			const float* __restrict__ w, int n, float eps)
+{
+	double ss = 0.0;
+#if defined(__aarch64__)
+	float32x4_t acc0 = vdupq_n_f32(0.0f);
+	float32x4_t acc1 = vdupq_n_f32(0.0f);
+	int i = 0;
+	for (; i + 7 < n; i += 8) {
+		float32x4_t a = vld1q_f32(src + i);
+		float32x4_t b = vld1q_f32(src + i + 4);
+		acc0 = vfmaq_f32(acc0, a, a);
+		acc1 = vfmaq_f32(acc1, b, b);
+	}
+	ss = (double)vaddvq_f32(vaddq_f32(acc0, acc1));
+	for (; i < n; i++) {
+		ss += (double)src[i] * (double)src[i];
+	}
+#else
+	for (int i = 0; i < n; i++) {
+		ss += (double)src[i] * (double)src[i];
+	}
+#endif
+	const float inv = (float)(1.0 / sqrt(ss / (double)n + (double)eps));
+#if defined(__aarch64__)
+	int j = 0;
+	float32x4_t vinv = vdupq_n_f32(inv);
+	for (; j + 7 < n; j += 8) {
+		float32x4_t a = vld1q_f32(src + j);
+		float32x4_t b = vld1q_f32(src + j + 4);
+		float32x4_t wa = vld1q_f32(w + j);
+		float32x4_t wb = vld1q_f32(w + j + 4);
+		vst1q_f32(dst + j, vmulq_f32(vmulq_f32(a, vinv), wa));
+		vst1q_f32(dst + j + 4, vmulq_f32(vmulq_f32(b, vinv), wb));
+	}
+	for (; j < n; j++) {
+		dst[j] = src[j] * inv * w[j];
+	}
+#else
+	for (int j = 0; j < n; j++) {
+		dst[j] = src[j] * inv * w[j];
+	}
+#endif
+}
+
+/* Half-split Qwen3 RoPE using precomputed cos/sin rows */
+static inline void apply_rope_head(float* __restrict__ v, const float* __restrict__ cos_row,
+				   const float* __restrict__ sin_row, int head_dim)
+{
+	const int half = head_dim / 2;
+#if defined(__aarch64__)
+	int i = 0;
+	for (; i + 3 < half; i += 4) {
+		float32x4_t x = vld1q_f32(v + i);
+		float32x4_t y = vld1q_f32(v + half + i);
+		float32x4_t c = vld1q_f32(cos_row + i);
+		float32x4_t s = vld1q_f32(sin_row + i);
+		float32x4_t rx = vfmsq_f32(vmulq_f32(x, c), y, s);
+		float32x4_t ry = vfmaq_f32(vmulq_f32(y, c), x, s);
+		vst1q_f32(v + i, rx);
+		vst1q_f32(v + half + i, ry);
+	}
+	for (; i < half; i++) {
+		float x = v[i];
+		float y = v[half + i];
+		float c = cos_row[i];
+		float s = sin_row[i];
+		v[i] = x * c - y * s;
+		v[half + i] = y * c + x * s;
+	}
+#else
+	for (int i = 0; i < half; i++) {
+		float x = v[i];
+		float y = v[half + i];
+		float c = cos_row[i];
+		float s = sin_row[i];
+		v[i] = x * c - y * s;
+		v[half + i] = y * c + x * s;
+	}
+#endif
+}
+
+static inline void store_f32_to_kv(q_fp16_t* __restrict__ dst, const float* __restrict__ src, int n)
+{
+#if HAVE_NATIVE_FP16
+	int i = 0;
+	for (; i + 7 < n; i += 8) {
+		float16x4_t lo = vcvt_f16_f32(vld1q_f32(src + i));
+		float16x4_t hi = vcvt_f16_f32(vld1q_f32(src + i + 4));
+		vst1q_f16(dst + i, vcombine_f16(lo, hi));
+	}
+	for (; i < n; i++) {
+		dst[i] = (q_fp16_t)src[i];
+	}
+#else
+	memcpy(dst, src, sizeof(float) * n);
+#endif
+}
+
+static void softmax_f32(float* __restrict__ x, int n)
+{
+	float maxv = -FLT_MAX;
+	for (int i = 0; i < n; i++) {
+		if (x[i] > maxv) {
+			maxv = x[i];
+		}
+	}
+	double sum = 0.0;
+	for (int i = 0; i < n; i++) {
+		float e = expf(x[i] - maxv);
+		x[i] = e;
+		sum += (double)e;
+	}
+	const float inv = (float)(1.0 / sum);
+#if defined(__aarch64__)
+	int i = 0;
+	float32x4_t vinv = vdupq_n_f32(inv);
+	for (; i + 3 < n; i += 4) {
+		vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vinv));
+	}
+	for (; i < n; i++) {
+		x[i] *= inv;
+	}
+#else
+	for (int i = 0; i < n; i++) {
+		x[i] *= inv;
+	}
+#endif
+}
+
+/*
+ * GQA-grouped attention for one KV head serving `gqa` Q heads at position `seq_len - 1`:
+ * Loads each K[kv_h, t] and V[kv_h, t] vector ONCE and reuses it across all `gqa` Q heads.
+ */
+static void attention_gqa_group(const float* __restrict__ q_group,   /* [gqa, head_dim] */
+				const q_fp16_t* __restrict__ k_head, /* [max_tokens, head_dim] */
+				const q_fp16_t* __restrict__ v_head, /* [max_tokens, head_dim] */
+				float* __restrict__ out_group,	     /* [gqa, head_dim] */
+				float* __restrict__ scores_buf,	     /* [gqa, seq_len] */
+				int gqa, int seq_len, int head_dim, float scale)
+{
+	/* Fast specialized path for Qwen3's gqa == 4 (32 Q heads / 8 KV heads) */
+	if (gqa == 4) {
+		const float* q0 = q_group + 0 * head_dim;
+		const float* q1 = q_group + 1 * head_dim;
+		const float* q2 = q_group + 2 * head_dim;
+		const float* q3 = q_group + 3 * head_dim;
+		float* s0 = scores_buf + (size_t)0 * seq_len;
+		float* s1 = scores_buf + (size_t)1 * seq_len;
+		float* s2 = scores_buf + (size_t)2 * seq_len;
+		float* s3 = scores_buf + (size_t)3 * seq_len;
+
+		for (int t = 0; t < seq_len; t++) {
+			const q_fp16_t* kt = k_head + (size_t)t * head_dim;
+#if HAVE_NATIVE_FP16
+			float32x4_t a0 = vdupq_n_f32(0.0f);
+			float32x4_t a1 = vdupq_n_f32(0.0f);
+			float32x4_t a2 = vdupq_n_f32(0.0f);
+			float32x4_t a3 = vdupq_n_f32(0.0f);
+			int d = 0;
+			for (; d + 7 < head_dim; d += 8) {
+				float16x8_t kh = vld1q_f16(kt + d);
+				float32x4_t klo = vcvt_f32_f16(vget_low_f16(kh));
+				float32x4_t khi = vcvt_f32_f16(vget_high_f16(kh));
+				a0 = vfmaq_f32(vfmaq_f32(a0, vld1q_f32(q0 + d), klo),
+					       vld1q_f32(q0 + d + 4), khi);
+				a1 = vfmaq_f32(vfmaq_f32(a1, vld1q_f32(q1 + d), klo),
+					       vld1q_f32(q1 + d + 4), khi);
+				a2 = vfmaq_f32(vfmaq_f32(a2, vld1q_f32(q2 + d), klo),
+					       vld1q_f32(q2 + d + 4), khi);
+				a3 = vfmaq_f32(vfmaq_f32(a3, vld1q_f32(q3 + d), klo),
+					       vld1q_f32(q3 + d + 4), khi);
+			}
+			float d0 = vaddvq_f32(a0), d1 = vaddvq_f32(a1);
+			float d2 = vaddvq_f32(a2), d3 = vaddvq_f32(a3);
+			for (; d < head_dim; d++) {
+				float kv = (float)kt[d];
+				d0 += q0[d] * kv;
+				d1 += q1[d] * kv;
+				d2 += q2[d] * kv;
+				d3 += q3[d] * kv;
+			}
+			s0[t] = d0 * scale;
+			s1[t] = d1 * scale;
+			s2[t] = d2 * scale;
+			s3[t] = d3 * scale;
+#else
+			float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+			for (int d = 0; d < head_dim; d++) {
+				float kv = (float)kt[d];
+				d0 += q0[d] * kv;
+				d1 += q1[d] * kv;
+				d2 += q2[d] * kv;
+				d3 += q3[d] * kv;
+			}
+			s0[t] = d0 * scale;
+			s1[t] = d1 * scale;
+			s2[t] = d2 * scale;
+			s3[t] = d3 * scale;
+#endif
+		}
+
+		softmax_f32(s0, seq_len);
+		softmax_f32(s1, seq_len);
+		softmax_f32(s2, seq_len);
+		softmax_f32(s3, seq_len);
+
+		float* o0 = out_group + 0 * head_dim;
+		float* o1 = out_group + 1 * head_dim;
+		float* o2 = out_group + 2 * head_dim;
+		float* o3 = out_group + 3 * head_dim;
+		memset(out_group, 0, sizeof(float) * 4 * head_dim);
+
+		for (int t = 0; t < seq_len; t++) {
+			const q_fp16_t* vt = v_head + (size_t)t * head_dim;
+			const float p0 = s0[t], p1 = s1[t], p2 = s2[t], p3 = s3[t];
+#if HAVE_NATIVE_FP16
+			int d = 0;
+			for (; d + 7 < head_dim; d += 8) {
+				float16x8_t vh = vld1q_f16(vt + d);
+				float32x4_t vlo = vcvt_f32_f16(vget_low_f16(vh));
+				float32x4_t vhi = vcvt_f32_f16(vget_high_f16(vh));
+				vst1q_f32(o0 + d, vfmaq_n_f32(vld1q_f32(o0 + d), vlo, p0));
+				vst1q_f32(o0 + d + 4, vfmaq_n_f32(vld1q_f32(o0 + d + 4), vhi, p0));
+				vst1q_f32(o1 + d, vfmaq_n_f32(vld1q_f32(o1 + d), vlo, p1));
+				vst1q_f32(o1 + d + 4, vfmaq_n_f32(vld1q_f32(o1 + d + 4), vhi, p1));
+				vst1q_f32(o2 + d, vfmaq_n_f32(vld1q_f32(o2 + d), vlo, p2));
+				vst1q_f32(o2 + d + 4, vfmaq_n_f32(vld1q_f32(o2 + d + 4), vhi, p2));
+				vst1q_f32(o3 + d, vfmaq_n_f32(vld1q_f32(o3 + d), vlo, p3));
+				vst1q_f32(o3 + d + 4, vfmaq_n_f32(vld1q_f32(o3 + d + 4), vhi, p3));
+			}
+			for (; d < head_dim; d++) {
+				float vv = (float)vt[d];
+				o0[d] += p0 * vv;
+				o1[d] += p1 * vv;
+				o2[d] += p2 * vv;
+				o3[d] += p3 * vv;
+			}
+#else
+			for (int d = 0; d < head_dim; d++) {
+				float vv = (float)vt[d];
+				o0[d] += p0 * vv;
+				o1[d] += p1 * vv;
+				o2[d] += p2 * vv;
+				o3[d] += p3 * vv;
+			}
+#endif
 		}
 		return;
 	}
 
-	//Generic path: fall back to the original per-element indexing.
-	const int shared_dim = cols;
-
-#pragma omp parallel for
-	for (int i = 0; i < (out->rows * out->cols); i++) {
-
-		//Calculate some extra index vars
-		int row = i / out->cols;
-		int col = i % out->cols;
-
-		//Accumulate the dot product into a double
-		double out_element = 0;
-		for (int j = 0; j < shared_dim; j++) {
-
-			//Calculate the group index so we know which quantization scale to use
-			int group = (row * groups_per_row) + (j / group_size);
-
-			//Get our quantized element
-			int index;
-			if ((((left->cols * row) + j) & 1) == 0) { //Even, get bottom half
-				index = (left->data[((left->cols * row) + j) >> 1] & 0x0F);
-			} else { //Odd, get top half
-				index = (left->data[((left->cols * row) + j) >> 1] & 0xF0) >> 4;
+	/* Generic GQA path for any num_q / num_kv ratio */
+	for (int g = 0; g < gqa; g++) {
+		const float* qg = q_group + (size_t)g * head_dim;
+		float* sg = scores_buf + (size_t)g * seq_len;
+		for (int t = 0; t < seq_len; t++) {
+			const q_fp16_t* kt = k_head + (size_t)t * head_dim;
+			float dot = 0.0f;
+			for (int d = 0; d < head_dim; d++) {
+				dot += qg[d] * (float)kt[d];
 			}
-
-			out_element +=
-				*mat_rowcol(right, j, col) * left->scale[group] * (index - 7);
+			sg[t] = dot * scale;
 		}
-
-		*mat_rowcol(out, row, col) = out_element;
+		softmax_f32(sg, seq_len);
+		float* og = out_group + (size_t)g * head_dim;
+		memset(og, 0, sizeof(float) * head_dim);
+		for (int t = 0; t < seq_len; t++) {
+			const q_fp16_t* vt = v_head + (size_t)t * head_dim;
+			const float p = sg[t];
+			for (int d = 0; d < head_dim; d++) {
+				og[d] += p * (float)vt[d];
+			}
+		}
 	}
 }
-
-
-//Same as create_qmatrix, but also destroy the base matrix
-q_matrix* create_qmatrix_and_destroy(matrix* base, int group_size)
-{
-
-	q_matrix* qmat = create_qmatrix(base, group_size);
-	destroy_matrix(base);
-	return qmat;
-}
-
-
-#else //ALL_FLOATS
-
-//If we're not using quantized matrices, use this no-op shim
-//This was easier to do than adding conditionally compiled code to my safetensors loader :)
-matrix* create_qmatrix_and_destroy(matrix* base, int group_size)
-{
-	return base;
-}
-
-#endif //ALL_FLOATS
-
 
 /*
 ================================================================================
@@ -820,30 +2124,13 @@ matrix* create_qmatrix_and_destroy(matrix* base, int group_size)
 ================================================================================
 */
 
-
-//Create a 256-element table that maps a byte to its BBPE token ID
-//Arguments are an array of vocab strings, indexed by token ID, and the length of that array
-//Returns NULL on failure
-//
-//The general process is to go through:
-// - Create byte -> codepoint table
-// - Create byte -> UTF-8 1-char string table from byte -> codepoint table
-// - Search through the provided vocab, and find token IDs in it that match the strings
-//We only do this work once, though, so it's not a big deal that it's complicated
-//We use this table to do the initial tokenization of the user prompt text
-int* create_byte_to_token_table(char** vocab_strings, int vocab_size)
+static int* create_byte_to_token_table(char** vocab_strings, int vocab_size)
 {
-
-
-	//Table that maps byte values to a unicode codepoint
 	int byte_to_codepoint[256] = {0};
 
-	//Let through ASCII printable characters (33-126)
 	for (int i = 33; i <= 126; i++) {
 		byte_to_codepoint[i] = i;
 	}
-
-	//Let through Latin-1 printable characters, minus a few (161-172 and 174-255)
 	for (int i = 161; i <= 172; i++) {
 		byte_to_codepoint[i] = i;
 	}
@@ -851,7 +2138,6 @@ int* create_byte_to_token_table(char** vocab_strings, int vocab_size)
 		byte_to_codepoint[i] = i;
 	}
 
-	//Take all of the yet-to-be-set elements and assign them with codepoints 256, 257, 258...
 	int cur_codepoint = 256;
 	for (int i = 0; i <= 255; i++) {
 		if (byte_to_codepoint[i] == 0) {
@@ -859,50 +2145,28 @@ int* create_byte_to_token_table(char** vocab_strings, int vocab_size)
 		}
 	}
 
-
-	//Table that maps a byte to its UTF-8 character in a 1-char string
-	//Our UTF-8 chars will only ever be 1 or 2 bytes, so 3 is fine here (2 bytes plus '\0')
 	unsigned char byte_to_utf8[256][3] = {0};
-
-	//Iterate over the codepoints
 	for (int i = 0; i <= 255; i++) {
-
 		int codepoint = byte_to_codepoint[i];
-
-		//If it's less than 127, we just pass it through
 		if (codepoint <= 127) {
-			byte_to_utf8[i][0] = codepoint;
+			byte_to_utf8[i][0] = (unsigned char)codepoint;
 			byte_to_utf8[i][1] = '\0';
-		}
-
-		//If it's greater than 127, we need to do some bit twiddling
-		//and map it into bytes as 110xxxxx 10xxxxxx
-		else {
-			byte_to_utf8[i][0] = ((codepoint >> 6) & 0x1F) | 0xC0;
-			byte_to_utf8[i][1] = (codepoint & 0x3F) | 0x80;
+		} else {
+			byte_to_utf8[i][0] = (unsigned char)(((codepoint >> 6) & 0x1F) | 0xC0);
+			byte_to_utf8[i][1] = (unsigned char)((codepoint & 0x3F) | 0x80);
 			byte_to_utf8[i][2] = '\0';
 		}
 	}
 
-
-	//Table that maps a byte to its token ID
 	int* byte_to_token = (int*)calloc(256, sizeof(int));
 	if (byte_to_token == NULL) {
 		return NULL;
 	}
 
-	//Go through and find the token IDs from the vocab
-	//This is done with a slow linear search, but that's okay because all of the
-	//tokens we need to find are right at the start of the vocab anyway
 	for (int i = 0; i <= 255; i++) {
-
-		//We set this flag if we find the token before we exit the loop
 		uint8_t found_token = 0;
-
-		//Iterate through the vocab strings and try to find a match
 		for (int j = 0; j < vocab_size; j++) {
-			if (vocab_strings[j]
-			    != NULL) { //Ignore tokens with no string instead of crashing
+			if (vocab_strings[j] != NULL) {
 				if (strcmp((const char*)byte_to_utf8[i], vocab_strings[j]) == 0) {
 					byte_to_token[i] = j;
 					found_token = 1;
@@ -910,9 +2174,6 @@ int* create_byte_to_token_table(char** vocab_strings, int vocab_size)
 				}
 			}
 		}
-
-		//If we didn't find a token for this codepoint/string, clean up and bail because continuing is pointless
-		//This should only happen if the vocab is bad/incomplete
 		if (!found_token) {
 			free(byte_to_token);
 			return NULL;
@@ -922,46 +2183,21 @@ int* create_byte_to_token_table(char** vocab_strings, int vocab_size)
 	return byte_to_token;
 }
 
-
-/*
-
-Convention note:
-
-In the following code, I reference tok1, tok2, and tok3 a lot.
-I thought of each merge rule as a set of 3 token IDs, such that:
-
-tok1 + tok2 => tok3
-
-That is, tok1 on the left and tok2 on the right are a "merge pair" that merges into tok3.
-
-I coulda made it more obvious, but it made sense at the time and it's too late now, so just roll with it :)
-
-*/
-
-
-//Contains all of the merge rules, loaded in a format that's fast (enough) to search through
 struct merge_rules {
-	int** rules; //Array of int arrays.  The outer array is indexed by tok1, and each int array contains (tok2, tok3, rank) triplets for each merge rule
-	//The `rank` is the global rank of the merge rule.  We need to track it to make sure we obey the *global* merge rule order (which matters)
-	int* sizes; //Array of sizes of the rule arrays in merge triplets (so size = num_ints_in_array / 3)
-	int size; //Size of the two above arrays (which should be model->vocab_size)
+	int** rules;
+	int* sizes;
+	int size;
 };
 
-//Packed item for qsort()-ing
 struct vocab_entry {
 	int id;
 	char* string;
 };
 
-//Comparison function for qsort()
-//3 weeks later me says: I find your lack of const in this function disturbing
-int compare_vocab_entry(const void* a, const void* b)
+static int compare_vocab_entry(const void* a, const void* b)
 {
-
 	const struct vocab_entry* c = (const struct vocab_entry*)a;
 	const struct vocab_entry* d = (const struct vocab_entry*)b;
-
-	//Because reasons we have to properly handle NULL now, so just make sure it gets sorted to the end of the array
 	if (c->string == NULL && d->string == NULL) {
 		return 0;
 	} else if (c->string == NULL) {
@@ -969,36 +2205,12 @@ int compare_vocab_entry(const void* a, const void* b)
 	} else if (d->string == NULL) {
 		return -1;
 	}
-
 	return strcmp(c->string, d->string);
 }
 
-
-/*
-Outdated snippet from the header below that was just too funny to delete:
-
-// - A pointer to an int pointer pointer (pointer to array of int arrays) for the merge rules;
-//   Create local int ** var and pass a pointer to it for this one
-
-Even I can't really understand that, and I'm the one who wrote it XD
-*/
-
-
-//Parse the merges in the JSON (well, cJSON) into our indexed list of token merges
-//Args are:
-// - cJSON pointer to an array of two-element arrays that contain the merge pairs as strings
-// - Array of vocab strings, indexed by token ID
-// - Length of array of vocab strings
-//
-//Returns a struct containing all of the merge rules and assosciated metadata, or NULL on failure
-struct merge_rules* create_merge_rules_struct(cJSON* merges, char** vocab_strings, int num_strings)
+static struct merge_rules* create_merge_rules_struct(cJSON* merges, char** vocab_strings,
+						     int num_strings)
 {
-
-
-	//Linear search is too slow, so we need to sort the vocab strings so we can do fast lookup by
-	//string (which we need to do in order to convert the strings to token IDs), but we also need
-	//to carry along the token IDs that are assosciated with the strings.  So, we create an array
-	//of vocab_entry structs, which pack the string and ID into one element, and we sort that by the string member
 	struct vocab_entry* vocab =
 		(struct vocab_entry*)malloc(sizeof(struct vocab_entry) * num_strings);
 	if (vocab == NULL) {
@@ -1008,155 +2220,107 @@ struct merge_rules* create_merge_rules_struct(cJSON* merges, char** vocab_string
 		vocab[i].string = vocab_strings[i];
 		vocab[i].id = i;
 	}
-
 	qsort(vocab, num_strings, sizeof(struct vocab_entry), compare_vocab_entry);
 
-
-	//Allocate array of pointers to merge rule arrays and init to NULL
-	int** merge_rules_by_token = (int**)malloc(sizeof(int*) * num_strings);
-	if (merge_rules_by_token == NULL) {
-		free(vocab);
-		return NULL;
-	}
-	for (int i = 0; i < num_strings; i++) {
-		merge_rules_by_token[i] = NULL;
-	}
-
-	//Allocate table of rule list sizes
-	int* num_rules_per_token =
-		calloc(num_strings, sizeof(int)); //All start as zero because calloc
-	if (num_rules_per_token == NULL) {
+	int** merge_rules_by_token = (int**)calloc(num_strings, sizeof(int*));
+	int* num_rules_per_token = (int*)calloc(num_strings, sizeof(int));
+	int* cap_per_token = (int*)calloc(num_strings, sizeof(int));
+	if (merge_rules_by_token == NULL || num_rules_per_token == NULL || cap_per_token == NULL) {
 		free(merge_rules_by_token);
+		free(num_rules_per_token);
+		free(cap_per_token);
 		free(vocab);
 		return NULL;
 	}
 
-	//Walk through each merge rule
 	cJSON* rule = NULL;
-	int index =
-		0; //We need the index/loop counter, but cJSON_ArrayForEach() doesn't give us one, so we track it ourselves
+	int index = 0;
 	cJSON_ArrayForEach(rule, merges)
 	{
-
-		//Get the two token strings for this merge rule, and their concatenation as well
 		char* str1 = rule->child->valuestring;
 		char* str2 = rule->child->next->valuestring;
-		char str3
-			[strlen(str1) + strlen(str2)
-			 + 1]; //yay for VLAs so we don't have to touch the heap for trivial stuff like this
-		strcpy(str3, str1);
-		strcat(str3, str2);
+		size_t l1 = strlen(str1);
+		size_t l2 = strlen(str2);
+		char str3[l1 + l2 + 1];
+		memcpy(str3, str1, l1);
+		memcpy(str3 + l1, str2, l2 + 1);
 
-		//Initialize our three token IDs with a guard value
 		int tok1 = -1, tok2 = -1, tok3 = -1;
-
-		//Do a binary search through the vocab and try to find our tokens
-		char* strs[] = {str1, str2, str3};
-		int* toks[] = {&tok1, &tok2, &tok3};
-		for (int i = 0; i <= 2; i++) {
-
-			//bsearch() needs a equivalent result element to compare against the data with the comparison function
+		char* strs[3] = {str1, str2, str3};
+		int* toks[3] = {&tok1, &tok2, &tok3};
+		for (int i = 0; i < 3; i++) {
 			struct vocab_entry key;
 			key.string = strs[i];
-
-			//Search!
-			struct vocab_entry* result =
-				bsearch(&key, vocab, num_strings, sizeof(struct vocab_entry),
-					compare_vocab_entry);
+			struct vocab_entry* result = (struct vocab_entry*)bsearch(
+				&key, vocab, num_strings, sizeof(struct vocab_entry),
+				compare_vocab_entry);
 			if (result != NULL) {
 				*toks[i] = result->id;
 			}
 		}
 
-
-		//Did we find them?  If not, clean up and bail
 		if (tok1 == -1 || tok2 == -1 || tok3 == -1) {
 			for (int i = 0; i < num_strings; i++) {
 				free(merge_rules_by_token[i]);
 			}
 			free(merge_rules_by_token);
 			free(num_rules_per_token);
+			free(cap_per_token);
 			free(vocab);
 			return NULL;
 		}
 
-		//If we *did* find them, grow the rule list for tok1, and add the rule to it
-		num_rules_per_token[tok1] += 1;
-		int* temp_ptr = realloc(merge_rules_by_token[tok1],
-					sizeof(int) * num_rules_per_token[tok1] * 3);
-
-		if (temp_ptr != NULL) {
-			merge_rules_by_token[tok1] = temp_ptr;
-		} else {
-			for (int i = 0; i < num_strings; i++) {
-				free(merge_rules_by_token[i]);
+		int cnt = num_rules_per_token[tok1];
+		if (cnt >= cap_per_token[tok1]) {
+			int new_cap = (cap_per_token[tok1] == 0) ? 4 : (cap_per_token[tok1] * 2);
+			int* tmp = (int*)realloc(merge_rules_by_token[tok1],
+						 sizeof(int) * (size_t)new_cap * 3);
+			if (tmp == NULL) {
+				for (int i = 0; i < num_strings; i++) {
+					free(merge_rules_by_token[i]);
+				}
+				free(merge_rules_by_token);
+				free(num_rules_per_token);
+				free(cap_per_token);
+				free(vocab);
+				return NULL;
 			}
-			free(merge_rules_by_token);
-			free(num_rules_per_token);
-			free(vocab);
-			return NULL;
+			merge_rules_by_token[tok1] = tmp;
+			cap_per_token[tok1] = new_cap;
 		}
 
-		merge_rules_by_token[tok1][(num_rules_per_token[tok1] - 1) * 3] = tok2;
-		merge_rules_by_token[tok1][((num_rules_per_token[tok1] - 1) * 3) + 1] = tok3;
-		merge_rules_by_token[tok1][((num_rules_per_token[tok1] - 1) * 3) + 2] = index;
-
+		merge_rules_by_token[tok1][cnt * 3 + 0] = tok2;
+		merge_rules_by_token[tok1][cnt * 3 + 1] = tok3;
+		merge_rules_by_token[tok1][cnt * 3 + 2] = index;
+		num_rules_per_token[tok1] = cnt + 1;
 		index++;
 	}
 
-	//Allocate a return struct, populate it, and return it
-	struct merge_rules* rules_struct = malloc(sizeof(struct merge_rules));
+	free(cap_per_token);
+	free(vocab);
+
+	struct merge_rules* rules_struct = (struct merge_rules*)malloc(sizeof(struct merge_rules));
 	if (rules_struct == NULL) {
 		for (int i = 0; i < num_strings; i++) {
 			free(merge_rules_by_token[i]);
 		}
 		free(merge_rules_by_token);
 		free(num_rules_per_token);
-		free(vocab);
 		return NULL;
 	}
 
 	rules_struct->rules = merge_rules_by_token;
 	rules_struct->sizes = num_rules_per_token;
 	rules_struct->size = num_strings;
-
-	free(vocab); //No, please don't leak 2MB of memory, thanks
-
 	return rules_struct;
 }
 
-
-//Do the BBPE tokenizer token merging.
-//Args are:
-// - Array of token IDs
-// - Length of that array
-// - Pointer to our merge rules struct
-//
-//Returns the total number of tokens post-merging
-//
-//Note: We modify *tokens, and store our merged set there, but only the
-//first n (n is returned from the function) tokens are the result (the rest is garbage)
-//If you want, realloc() the array to sizeof(int) * n afterwards
-int merge_tokens(int* tokens, int num_tokens, struct merge_rules* merge_struct)
+static int merge_tokens(int* tokens, int num_tokens, struct merge_rules* merge_struct)
 {
-
-	//Convenience unpack
 	int** rules_per_token = merge_struct->rules;
 	int* size_per_token = merge_struct->sizes;
-	int vocab_size = merge_struct->size;
 
-
-	//Begin merging loop!
 	while (1) {
-
-		//Setup and initialize the rank and tok3 arrays
-
-		//It's very inefficient to update the *entire* pair_tok3/pair_rank arrays *every loop iteration* instead of
-		//just updating what we change when we merge token pairs, but screw it, I just want to get this working
-		//Update: This is actually waaaaaaaaay more than performant enough for my needs, so I'm not going to bother changing it
-
-		//Check if we only have 1 token, and if so, just return
-		//If we somehow have 0 or negative tokens, also return because the calling code has obviously gone pear-shaped
 		if (num_tokens < 2) {
 			return num_tokens;
 		}
@@ -1164,56 +2328,35 @@ int merge_tokens(int* tokens, int num_tokens, struct merge_rules* merge_struct)
 		int pair_rank[num_tokens - 1];
 		int pair_tok3[num_tokens - 1];
 
-		//Loop once for every token pair
 		for (int i = 0; i < num_tokens - 1; i++) {
-
-			//Get a token pair from the array
 			int tok1 = tokens[i];
 			int tok2 = tokens[i + 1];
-
-			//Set the output token and rank to a sentinel value.  If it stays like this then there's no merge for this pair
 			pair_tok3[i] = -1;
 			pair_rank[i] = -1;
 
-			//If we have a list of merge rules, run through it and try to find a match for tok2
-			//If we find one, write it into pair_rank and pair_tok3 and stop looping
 			if (rules_per_token[tok1] != NULL) {
-				for (int j = 0; j < size_per_token[tok1]; j++) {
-					if (rules_per_token[tok1][j * 3] == tok2) {
-						pair_tok3[i] = rules_per_token[tok1][(j * 3) + 1];
-						pair_rank[i] = rules_per_token[tok1][(j * 3) + 2];
+				int sz = size_per_token[tok1];
+				int* r = rules_per_token[tok1];
+				for (int j = 0; j < sz; j++) {
+					if (r[j * 3] == tok2) {
+						pair_tok3[i] = r[j * 3 + 1];
+						pair_rank[i] = r[j * 3 + 2];
 						break;
 					}
 				}
 			}
 		}
 
-
-		//Check for our stop condition: all tok3's are -1, or "no more possible merges"
-		uint8_t stop = 1;
-		for (int i = 0; i < num_tokens - 1; i++) {
-			if (pair_tok3[i] != -1) {
-				stop = 0;
-				break;
-			}
-		}
-		if (stop) {
-			break;
-		}
-
-
-		//Find the lowest-rank merge pair
 		int lowest_rank = INT_MAX;
 		for (int i = 0; i < num_tokens - 1; i++) {
-			if (pair_rank[i] < lowest_rank && pair_rank[i] != -1) {
+			if (pair_rank[i] != -1 && pair_rank[i] < lowest_rank) {
 				lowest_rank = pair_rank[i];
 			}
 		}
+		if (lowest_rank == INT_MAX) {
+			break;
+		}
 
-
-		//Walk through the token list and merge tokens and insert null tokens as we go
-		//Note: We increment i in the loop body because we don't want to try to merge the null token we just inserted
-		//      Trying to do so would be silly, yanno?
 		for (int i = 0; i < num_tokens - 1; i++) {
 			if (pair_rank[i] == lowest_rank) {
 				tokens[i] = pair_tok3[i];
@@ -1222,414 +2365,141 @@ int merge_tokens(int* tokens, int num_tokens, struct merge_rules* merge_struct)
 			}
 		}
 
-		//Compact the token array, count null tokens, and update total token count
-		int r = 0, w = 0; //Read and write indicies
-		int nulls = 0;	  //The number of null tokens we found
-		while (r < num_tokens) {
+		int w = 0;
+		for (int r = 0; r < num_tokens; r++) {
 			if (tokens[r] != -1) {
-				tokens[w] = tokens[r];
-				r++;
-				w++;
-			} else {
-				r++;
-				nulls++;
+				tokens[w++] = tokens[r];
 			}
 		}
-		num_tokens -= nulls;
+		num_tokens = w;
 	}
 
 	return num_tokens;
 }
 
-
-//Takes a string, and tokenizes it, returning an allocated string of tokens
-//Arguments:
-//- Input string
-//- The merge rule struct
-//- The char/byte to token table
-//
-//Returns a string of tokens, terminated by -1, or NULL on failure
-int* tokenize_string(unsigned char* input_string, struct merge_rules* merges, int* char_to_token)
+static int* tokenize_string(const unsigned char* input_string, struct merge_rules* merges,
+			    int* char_to_token)
 {
-
-	//Allocate memory for the token buffer
-	int num_tokens = strlen(input_string);
-	int* tokens = malloc(
-		sizeof(int)
-		* (num_tokens
-		   + 1)); //Allocate one more for the terminator (in case no tokens are merged)
+	int num_tokens = (int)strlen((const char*)input_string);
+	int* tokens = (int*)malloc(sizeof(int) * (size_t)(num_tokens + 1));
 	if (tokens == NULL) {
 		return NULL;
 	}
 
-	//Do the initial tokenization
 	for (int i = 0; i < num_tokens; i++) {
 		tokens[i] = char_to_token[input_string[i]];
 	}
 
-	//Merge them
 	num_tokens = merge_tokens(tokens, num_tokens, merges);
-
-	//Add terminator
 	tokens[num_tokens] = -1;
 
-	//Shrink the array afterward to however many tokens are left
-	int* temp = realloc(tokens, sizeof(int) * (num_tokens + 1)); //Again, +1 for the terminator
-	if (temp == NULL) {
-		free(tokens);
-		return NULL;
+	int* temp = (int*)realloc(tokens, sizeof(int) * (size_t)(num_tokens + 1));
+	if (temp != NULL) {
+		tokens = temp;
 	}
-	tokens = temp;
-
 	return tokens;
 }
 
-
-//Takes a vocab string, decodes it from the UTF-8 back into raw bytes, and prints it out
-void print_vocab_string(unsigned char* string)
+static void print_vocab_string(const unsigned char* string)
 {
+	static int initialized = 0;
+	static int codepoint_to_byte[512];
 
-
-	//First, do the whole rigamarole to calculate the byte-to-codepoint table again
-
-	//Table that maps byte values to a unicode codepoint
-	int byte_to_codepoint[256] = {0};
-
-	//Let through ASCII printable characters (33-126)
-	for (int i = 33; i <= 126; i++) {
-		byte_to_codepoint[i] = i;
-	}
-
-	//Let through Latin-1 printable characters, minus a few (161-172 and 174-255)
-	for (int i = 161; i <= 172; i++) {
-		byte_to_codepoint[i] = i;
-	}
-	for (int i = 174; i <= 255; i++) {
-		byte_to_codepoint[i] = i;
-	}
-
-	//Take all of the yet-to-be-set elements and assign them with codepoints 256, 257, 258...
-	int cur_codepoint = 256;
-	for (int i = 0; i <= 255; i++) {
-		if (byte_to_codepoint[i] == 0) {
-			byte_to_codepoint[i] = cur_codepoint++;
+	if (!initialized) {
+		int byte_to_codepoint[256] = {0};
+		for (int i = 33; i <= 126; i++) {
+			byte_to_codepoint[i] = i;
 		}
-	}
-
-
-	//Find the max value (it won't be very big)
-	int max = 0;
-	for (int i = 0; i <= 255; i++) {
-		if (byte_to_codepoint[i] > max) {
-			max = byte_to_codepoint[i];
+		for (int i = 161; i <= 172; i++) {
+			byte_to_codepoint[i] = i;
 		}
+		for (int i = 174; i <= 255; i++) {
+			byte_to_codepoint[i] = i;
+		}
+		int cur_codepoint = 256;
+		for (int i = 0; i <= 255; i++) {
+			if (byte_to_codepoint[i] == 0) {
+				byte_to_codepoint[i] = cur_codepoint++;
+			}
+		}
+		for (int i = 0; i <= 255; i++) {
+			codepoint_to_byte[byte_to_codepoint[i]] = i;
+		}
+		initialized = 1;
 	}
 
-	//Create a reverse table that goes back the other way, from codepoints to bytes
-	int codepoint_to_byte[max + 1];
-	for (int i = 0; i <= 255; i++) {
-		codepoint_to_byte[byte_to_codepoint[i]] = i;
-	}
-
-
-	//Print the vocab string
 	for (int i = 0; string[i] != '\0'; i++) {
-
-		//Get the first byte of the (potentially two-byte) UTF-8 character
 		int c = string[i];
-
-		//Convert the UTF-8 character to a unicode codepoint, fetching an additional byte if needed
 		int codepoint;
 		if (c > 127) {
 			i++;
-			codepoint = ((c & 0b00011111) << 6) | (string[i] & 0b00111111);
+			codepoint = ((c & 0x1F) << 6) | (string[i] & 0x3F);
 		} else {
 			codepoint = c;
 		}
-
-		//Print out the resultant byte
 		putchar(codepoint_to_byte[codepoint]);
 	}
 }
 
-
 /*
 ================================================================================
-                                 Math garbagio
+                                 Model Loader (mmap + Parallel Quant)
 ================================================================================
 */
 
-
-//Convert a bf16 to 32-bit float using a fast memcpy() operation
-//We can do this because with IEEE-754, bf16 is the top two bytes of a 32-bit float
-//The lower two bytes are just extra precision for the mantissa, and will be set to zero
-static inline float bf16tof(uint16_t bf)
-{
-	uint32_t u = ((uint32_t)bf) << 16;
-	float f = 0;
-	memcpy(&f, &u, sizeof(f));
-	return f;
-}
-
-
-//Compute the RMSNorm of a given column vector with the given weights and epsilon
-void column_vector_rmsnorm(matrix* x, matrix* weights, float epsilon)
-{
-
-	assert(x->cols == 1 && weights->cols == 1);
-	assert(x->rows == weights->rows);
-
-	//FP accumulator
-	double acc = 0;
-	float* xdata = x->data;
-	const int xstride = x->row_stride;
-	const float* wdata = weights->data;
-	const int wstride = weights->row_stride;
-
-	for (int i = 0; i < x->rows; i++) {
-		float element = xdata[i * xstride];
-		acc += (double)element * (double)element;
-	}
-
-	acc /= x->rows;
-
-	acc += epsilon;
-
-	acc = sqrt(acc);
-
-	acc = 1.0f / acc;
-
-	//Scale by inv-RMS and weights in one pass (was two full sweeps).
-	const float inv = (float)acc;
-	for (int i = 0; i < x->rows; i++) {
-		xdata[i * xstride] = xdata[i * xstride] * inv * wdata[i * wstride];
-	}
-}
-
-
-//Scale probabilities in a column vector so they add to 1
-void column_vector_probnorm(matrix* x)
-{
-
-	assert(x->cols == 1);
-
-	double sum = 0;
-	for (int i = 0; i < x->rows; i++) {
-		sum += *mat_rowcol(x, i, 0);
-	}
-
-	sum = 1.0f / sum;
-
-	mat_mul_scalar(x, sum);
-}
-
-
-//Apply RoPE to each column vector of the given matrix with the given
-//theta and offset into the context (offset = 0 means this batch is at the beginning of context)
-void matrix_rope_twist(matrix* mat, int offset, float theta)
-{
-
-	assert(mat->rows % 2 == 0);
-
-	const int half = mat->rows / 2;
-	//Precompute the per-row frequencies once (was powf() per element).
-	float* freq = (float*)malloc(sizeof(float) * half);
-	if (freq == NULL) {
-		return;
-	}
-	for (int row = 0; row < half; row++) {
-		freq[row] = powf(theta, ((float)-row * 2) / ((float)mat->rows));
-	}
-
-	for (int col = 0; col < mat->cols; col++) {
-
-		//The points we need to rotate are **NOT** stored in pairs like [x1, y1, x2, y2, ...]
-		//They're stored like, [x1, x2, ... , y1, y2, ...]
-		//So we have to index the column accordingly
-		//This is the problem that was causing the logits to go all over the place.  Finally figured out that Qwen 3 actually
-		//stores all x's then all y's instead of pairs, and it's fixed in like 3 lines of code.  And it only took me a MONTH to fix this!
-		//I really hate programming sometimes.  But at least it actually WORKS now.
-		float* coldata = mat->data;
-		const int rs = mat->row_stride;
-		const int cs = mat->col_stride;
-		for (int row = 0; row < half; row++) {
-
-			//Calculate the rotation angle with a gnarly formula
-			float angle = (col + offset) * freq[row];
-
-			//Then, get the sine and cosine of that angle...
-			float s = sinf(angle), c = cosf(angle);
-
-			//..and the x and y of the point we're rotating...
-			float* px = coldata + row * rs + col * cs;
-			float* py = coldata + (row + half) * rs + col * cs;
-			float x = *px;
-			float y = *py;
-
-			//...and apply the corresponding rotation matrix to it
-			//(trust me, it's a rotation matrix if you squint :)
-			*px = x * c - y * s;
-			*py = y * c + x * s;
-		}
-	}
-	free(freq);
-}
-
-
-//SiLU Activation function
-static inline float swish(float x)
-{
-	return x / (1 + expf(-x));
-}
-
-
-//Compute softmax on the given column vector
-//Note: Modifies in place, make a copy if you need to retain the original data
-void column_vector_softmax(matrix* x)
-{
-
-	assert(x->cols == 1);
-
-	//Find the max so we can subtract it from all elements in the actual calculation below
-	//This preserves numerical stability by ensuring that stuff wants to
-	//dwindle to zero more than it wants to blow up to infinity
-	float max = -FLT_MAX;
-	for (int row = 0; row < x->rows; row++) {
-		float value = *mat_rowcol(x, row, 0);
-		if (value > max) {
-			max = value;
-		}
-	}
-
-	double acc = 0;
-	for (int row = 0; row < x->rows; row++) {
-		*mat_rowcol(x, row, 0) = expf(*mat_rowcol(x, row, 0) - max);
-		acc += *mat_rowcol(x, row, 0);
-	}
-
-	acc = 1 / acc;
-	mat_mul_scalar(x, acc);
-}
-
-
-/*
-================================================================================
-                                 Model loader
-================================================================================
-*/
-
-
-//A single model layer/transformer block, and its weights
 struct model_layer {
+	float* input_norm;
 
-	//Pre-attention normalization weights
-	matrix* input_norm;
+	q4_matrix* q;
+	q4_matrix* k;
+	q4_matrix* v;
 
-	//QKV pre-head weights
-	q_matrix* q;
-	q_matrix* k;
-	q_matrix* v;
+	float* q_norm;
+	float* k_norm;
 
-	//QK norm weights
-	matrix* q_norm;
-	matrix* k_norm;
+	q4_matrix* o;
 
-	//MHA output down-project weights
-	q_matrix* o;
+	float* post_attention_norm;
 
-	//Post-attention normalization weights
-	matrix* post_attention_norm;
-
-	//Up-project, gate, and down-project MLP weights
-	q_matrix* up_proj;
-	q_matrix* gate_proj;
-	q_matrix* down_proj;
+	q4_matrix* up_proj;
+	q4_matrix* gate_proj;
+	q4_matrix* down_proj;
 };
 
-//Set everything to NULL
-void init_model_layer(model_layer* l)
-{
-	l->input_norm = NULL;
-	l->q = NULL;
-	l->k = NULL;
-	l->v = NULL;
-	l->q_norm = NULL;
-	l->k_norm = NULL;
-	l->o = NULL;
-	l->post_attention_norm = NULL;
-	l->up_proj = NULL;
-	l->gate_proj = NULL;
-	l->down_proj = NULL;
-}
-
-
-//Model parameters and data
 struct model {
+	int hidden_dim;
+	int head_dim;
+	int mlp_dim;
+	int num_q;
+	int num_kv;
 
-	//Parameters
-	int hidden_dim; //Size of the embedding vectors, between MHA and MLP, etc
-	int head_dim;	//Size of the multi-head attention per-head stuff
-	int mlp_dim;	//Intermediate size in the MLP blocks
-	int num_q;	//Number of Q heads (also total number of MHA heads)
-	int num_kv;	//Number of KV heads
+	float rms_epsilon;
+	float rope_theta;
 
-	float rms_epsilon; //Epsilon for RMSNorm calculations
-	float rope_theta;  //Theta for RoPE
+	int stop_token;
 
-	int stop_token; //The end-of-text/end-of-stream/end-of-turn token; <|im_end|>
+	int num_layers;
+	model_layer* layers;
 
-	//Model stuff
-	int num_layers;	     //Number of MHA + MLP layers in the model
-	model_layer* layers; //The per-layer weights
+	q8_matrix* embedding_vectors;
+	float* final_norm;
 
-	//The one-off weights
-	matrix* embedding_vectors; //Matrix of embedding vectors  NOTE: This is BIG.  Like 1.5GB big.  Consider quantizing.
-	matrix* final_norm; //Final normalization weights
+	/* Sampling parameters */
+	int top_k;
+	float top_p;
+	float min_p;
+	float temperature;
+	float rep_penalty;
+	int penalty_window;
 
-	//Sampling parameters
-	int top_k;	   //Maximum number of tokens to keep
-	float top_p;	   //Maximun total probability mass to keep
-	float min_p;	   //Cutoff below which a token will be discarded
-	float temperature; //The temperature parameter
-
-	float rep_penalty; //The repitition penalty per repeated token (something like 1.1 or whatever)
-	int penalty_window; //How far back (in tokens) to look in order to apply the repeat penalty (something like 128 tokens)
-
-
-	//Note: These never get populated; they're just here to be here for whever I get around to actually loading the
-	//      tokenizer properly, and I want to put it here
-	//Tokenizer stuff
-	int vocab_size;		    //Total number of tokens in the model vocabulary
-	char** vocab_strings;	    //Vocab strings, indexed by token
-	struct merge_rules* merges; //The merges struct for the tokenizer
+	int vocab_size;
+	char** vocab_strings;
+	struct merge_rules* merges;
 };
 
-void init_model(struct model* m)
+static void init_model(struct model* m)
 {
-
-	m->hidden_dim = 0;
-	m->head_dim = 0;
-	m->mlp_dim = 0;
-	m->num_q = 0;
-	m->num_kv = 0;
-
-	m->rms_epsilon = 0;
-	m->rope_theta = 0;
-
-	m->vocab_size = 0;
-	m->vocab_strings = NULL;
-	m->merges = NULL;
-
-	m->stop_token = 0;
-
-	m->num_layers = 0;
-	m->layers = NULL;
-
-	m->embedding_vectors = NULL;
-	m->final_norm = NULL;
-
-	//Guard value, in case we forget to initialize these
-	//If stuff is wonky I can at least see in GDB that I forgor to init them
+	memset(m, 0, sizeof(*m));
 	m->top_k = -1;
 	m->top_p = -1;
 	m->min_p = -1;
@@ -1638,142 +2508,54 @@ void init_model(struct model* m)
 	m->penalty_window = -1;
 }
 
-
-//Get the header size from an open safetensors file
-//Returns 0 on error
-uint64_t get_safetensors_header_size(FILE* file)
+static cJSON* parse_json_file(const char* filename)
 {
-
-	//TODO: check this call
-	fseek(file, 0, SEEK_SET);
-
-	//Get the metadata size
-	uint64_t meta_size = 0;
-	for (int i = 0; i <= 7; i++) {
-		uint8_t temp;
-		if (fread(&temp, 1, 1, file) != 1) {
-			return 0;
-		}
-		meta_size |= ((uint64_t)temp)
-			     << (i * 8); //Load the bytes in one at a time, little-endian order
-	}
-
-	return meta_size;
-}
-
-
-//Load the metadata JSON from the given open safetensors file, and return as cJSON data structure
-//Return NULL instead on failure
-//TODO: comment this thing
-cJSON* load_metadata_from_safetensors_file(FILE* file)
-{
-
-	if (file == NULL) {
-		return NULL;
-	}
-
-	//TODO: check this call
-	fseek(file, 0, SEEK_SET);
-
-	//Get the metadata size
-	uint64_t meta_size = get_safetensors_header_size(file);
-	if (meta_size == 0) {
-		return NULL;
-	}
-
-	char* meta_json_buffer = (char*)malloc(sizeof(char) * meta_size);
-	if (meta_json_buffer == NULL) {
-		return NULL;
-	}
-
-	//TODO: check this call
-	fseek(file, 8, SEEK_SET);
-
-	if (fread(meta_json_buffer, meta_size, 1, file) != 1) {
-		free(meta_json_buffer);
-		return NULL;
-	}
-
-	cJSON* metadata = cJSON_ParseWithLength(meta_json_buffer, meta_size);
-	free(meta_json_buffer);
-
-	return metadata; //If the JSON parse failed we still correctly return NULL here
-}
-
-
-//Load and parse a JSON file.  Returns the cJSON structure, or NULL on failure
-cJSON* parse_json_file(const char* filename)
-{
-
-	//Open le file
 	FILE* file = fopen(filename, "rb");
 	if (file == NULL) {
 		return NULL;
 	}
-
-	//Get le filesize
-	fseek(file, 0, SEEK_END);
+	fseeko(file, 0, SEEK_END);
 	off_t filesize = ftello(file);
 	if (filesize < 1) {
 		fclose(file);
 		return NULL;
 	}
-	fseek(file, 0, SEEK_SET);
+	fseeko(file, 0, SEEK_SET);
 
-
-	//Get le buffer
-	char* buffer = (char*)malloc(sizeof(char) * filesize);
+	char* buffer = (char*)malloc((size_t)filesize);
 	if (buffer == NULL) {
 		fclose(file);
 		return NULL;
 	}
-
-	//Read in le JSON
-	if (fread(buffer, filesize, 1, file) != 1) {
+	if (fread(buffer, (size_t)filesize, 1, file) != 1) {
 		free(buffer);
 		fclose(file);
 		return NULL;
 	}
 	fclose(file);
 
-	//Parse le JSON
-	cJSON* json = cJSON_ParseWithLength(buffer, filesize);
+	cJSON* json = cJSON_ParseWithLength(buffer, (size_t)filesize);
 	free(buffer);
-	if (json == NULL) {
-		return NULL;
-	}
-
 	return json;
 }
 
-
-//Load the important values from config.json into a model struct
-//Returns 1 on sucess, 0 on failure
-//Note: If we return failure, some elements in the given model may be set, or they may not be.
-uint8_t load_config_json(struct model* model, const char* filename)
+static uint8_t load_config_json(struct model* model, const char* filename)
 {
-
-	//Parse the JSON file
 	cJSON* json = parse_json_file(filename);
 	if (json == NULL) {
 		return 0;
 	}
 
-	//Tables of thingses to get, so we can make the code less repetitive
-	//...and yeah I know this is kind of ugly, but there's not much of a better
-	//way to do this sort of work in C unless you want to do cursed junk with macros
 	int* model_ints[8] = {&model->hidden_dim, &model->head_dim,  &model->mlp_dim,
 			      &model->num_q,	  &model->num_kv,    &model->vocab_size,
 			      &model->num_layers, &model->stop_token};
-	char* model_int_keys[8] = {
+	const char* model_int_keys[8] = {
 		"hidden_size",	       "head_dim",   "intermediate_size", "num_attention_heads",
 		"num_key_value_heads", "vocab_size", "num_hidden_layers", "eos_token_id"};
 
 	float* model_floats[2] = {&model->rms_epsilon, &model->rope_theta};
-	char* model_float_keys[2] = {"rms_norm_eps", "rope_theta"};
+	const char* model_float_keys[2] = {"rms_norm_eps", "rope_theta"};
 
-
-	//Get all of the integer stuff
 	for (int i = 0; i < 8; i++) {
 		cJSON* element = cJSON_GetObjectItemCaseSensitive(json, model_int_keys[i]);
 		if (element == NULL) {
@@ -1783,7 +2565,6 @@ uint8_t load_config_json(struct model* model, const char* filename)
 		*model_ints[i] = element->valueint;
 	}
 
-	//Get the float stuff
 	for (int i = 0; i < 2; i++) {
 		cJSON* element = cJSON_GetObjectItemCaseSensitive(json, model_float_keys[i]);
 		if (element == NULL) {
@@ -1797,123 +2578,247 @@ uint8_t load_config_json(struct model* model, const char* filename)
 	return 1;
 }
 
+#define ST_IO_BUF_BYTES (32ULL * 1024ULL * 1024ULL)
 
-//Little wrapper so we can have some saner function prototypes when passing a buncha junk around
-//For clarity on what all of this stuff is, look in load_model_from_dir() where we populate it
 struct safetensors_data {
 	int num_model_files;
-	FILE** model_files;
+	int* fds;
+	size_t* file_sizes;
+	uint64_t* header_sizes;
 	cJSON* index;
 	cJSON** headers;
+	uint16_t* io_buf;
+	size_t io_buf_bytes;
 	uint8_t have_index;
 };
 
-
-//Load the model weights specified by the string into a matrix from the safetensors file(s)
-//This function will make more sense if you read load_model_from_dir() first
-//Returns NULL on failure
-matrix* load_weights_from_safetensors(struct safetensors_data st, const char* string)
+static int pread_full(int fd, void* buf, size_t nbytes, off_t offset)
 {
-
-	//Figure out what file to access
-	int file_num;
-	if (st.have_index) {
-		cJSON* item = cJSON_GetObjectItemCaseSensitive(st.index, string);
-		if (item == NULL) {
-			return NULL;
+	uint8_t* p = (uint8_t*)buf;
+	size_t done = 0;
+	while (done < nbytes) {
+		ssize_t r = pread(fd, p + done, nbytes - done, offset + (off_t)done);
+		if (r <= 0) {
+			if (r < 0 && errno == EINTR) {
+				continue;
+			}
+			return 0;
 		}
-		file_num = item->valueint;
-	} else {
-		file_num = 0;
+		done += (size_t)r;
 	}
-	FILE* file = st.model_files[file_num];
-
-
-	//Find the weights we want to load
-	cJSON* weight_def = cJSON_GetObjectItemCaseSensitive(st.headers[file_num], string);
-	if (weight_def == NULL) {
-		return NULL;
-	}
-
-	//Check if the weights are not in BF16 format, and fail if so because we dont
-	//know how to handle anything else at the moment
-	cJSON* dtype = cJSON_GetObjectItemCaseSensitive(weight_def, "dtype");
-	if (strcmp(dtype->valuestring, "BF16") != 0) {
-		return NULL;
-	}
-
-	//Get some things
-	cJSON* shape = cJSON_GetObjectItemCaseSensitive(weight_def, "shape");
-	cJSON* data_offsets = cJSON_GetObjectItemCaseSensitive(weight_def, "data_offsets");
-
-	//Allocate our matrix (either a full matrix or just a column vector)
-	matrix* mat = NULL;
-	int shape_len = cJSON_GetArraySize(shape);
-	if (shape_len == 1) {
-		mat = create_matrix(shape->child->valueint, 1);
-	}
-	if (shape_len == 2) {
-		mat = create_matrix(shape->child->valueint, shape->child->next->valueint);
-	}
-	if (mat == NULL) { //If allocation failed, or the shape isn't 1D or 2D
-		return NULL;
-	}
-
-	//Read our file offsets
-	uint64_t header_size = get_safetensors_header_size(file);
-	if (header_size == 0) {
-		destroy_matrix(mat);
-		return NULL;
-	} //TODO: Figure out if there's a better way to do this than casting double to off_t, because this is bad and needs to be fixed
-	off_t start = ((off_t)data_offsets->child->valuedouble) + 8 + header_size;
-	off_t end = ((off_t)data_offsets->child->next->valuedouble) + 8 + header_size;
-	off_t length = end - start;
-
-
-	//Seek to the start of our data
-	if (fseeko(file, start, SEEK_SET) != 0) {
-		destroy_matrix(mat);
-		return NULL;
-	}
-
-	//Read in our data! Bulk-read the raw BF16 bytes, then convert in
-	//memory. (Was: one fread() per element --- that dominated load time.)
-	{
-		const int count = (int)(length / 2);
-		uint16_t* raw = (uint16_t*)malloc(sizeof(uint16_t) * count);
-		if (raw == NULL) {
-			destroy_matrix(mat);
-			return NULL;
-		}
-		if ((int)fread(raw, 2, count, file) != count) {
-			free(raw);
-			destroy_matrix(mat);
-			return NULL;
-		}
-		float* dst = mat->data;
-		const int rstride = mat->row_stride;
-		for (int i = 0; i < count; i++) {
-			dst[(i / mat->cols) * rstride + (i % mat->cols)] = bf16tof(raw[i]);
-		}
-		free(raw);
-	}
-
-	return mat;
+	return 1;
 }
 
-
-//Try to load the model from the given dir, and return NULL if it failed
-//This doesn't load the tokenizer stuff though, soo... do that yourself :P
-//Note: this assumes the dirname has a trailing path separator
-model* load_model_from_dir(const char* dirname)
+static int open_safetensors_file(const char* filepath, int* out_fd, size_t* out_sz,
+				 uint64_t* out_hdr_sz, cJSON** out_hdr)
 {
+	int fd = open(filepath, O_RDONLY);
+	if (fd < 0) {
+		return 0;
+	}
+#ifdef F_NOCACHE
+	/* Avoid flooding macOS Unified Buffer Cache with 7.5 GB of one-shot BF16 shards,
+	 * keeping our 2.4 GB quantized weights uncompressed in physical RAM from Turn 1. */
+	fcntl(fd, F_NOCACHE, 1);
+#endif
+#ifdef F_RDAHEAD
+	fcntl(fd, F_RDAHEAD, 1);
+#endif
+	struct stat st;
+	if (fstat(fd, &st) != 0 || st.st_size < 16) {
+		close(fd);
+		return 0;
+	}
+	size_t sz = (size_t)st.st_size;
 
+	uint64_t hdr_sz = 0;
+	if (!pread_full(fd, &hdr_sz, sizeof(hdr_sz), 0) || hdr_sz == 0 || 8 + hdr_sz > sz) {
+		close(fd);
+		return 0;
+	}
+
+	char* hdr_buf = (char*)malloc((size_t)hdr_sz);
+	if (hdr_buf == NULL) {
+		close(fd);
+		return 0;
+	}
+	if (!pread_full(fd, hdr_buf, (size_t)hdr_sz, 8)) {
+		free(hdr_buf);
+		close(fd);
+		return 0;
+	}
+
+	cJSON* hdr = cJSON_ParseWithLength(hdr_buf, (size_t)hdr_sz);
+	free(hdr_buf);
+	if (hdr == NULL) {
+		close(fd);
+		return 0;
+	}
+
+	*out_fd = fd;
+	*out_sz = sz;
+	*out_hdr_sz = hdr_sz;
+	*out_hdr = hdr;
+	return 1;
+}
+
+static int locate_bf16_tensor_info(const struct safetensors_data* st, const char* name, int* out_fd,
+				   off_t* out_offset, int* out_rows, int* out_cols)
+{
+	int file_num = 0;
+	if (st->have_index) {
+		cJSON* item = cJSON_GetObjectItemCaseSensitive(st->index, name);
+		if (item == NULL) {
+			return 0;
+		}
+		file_num = item->valueint;
+	}
+
+	cJSON* weight_def = cJSON_GetObjectItemCaseSensitive(st->headers[file_num], name);
+	if (weight_def == NULL) {
+		return 0;
+	}
+
+	cJSON* dtype = cJSON_GetObjectItemCaseSensitive(weight_def, "dtype");
+	if (dtype == NULL || strcmp(dtype->valuestring, "BF16") != 0) {
+		return 0;
+	}
+
+	cJSON* shape = cJSON_GetObjectItemCaseSensitive(weight_def, "shape");
+	cJSON* data_offsets = cJSON_GetObjectItemCaseSensitive(weight_def, "data_offsets");
+	int shape_len = cJSON_GetArraySize(shape);
+	if (shape_len == 1) {
+		*out_rows = shape->child->valueint;
+		*out_cols = 1;
+	} else if (shape_len == 2) {
+		*out_rows = shape->child->valueint;
+		*out_cols = shape->child->next->valueint;
+	} else {
+		return 0;
+	}
+
+	size_t start = (size_t)data_offsets->child->valuedouble + 8 + st->header_sizes[file_num];
+	size_t end =
+		(size_t)data_offsets->child->next->valuedouble + 8 + st->header_sizes[file_num];
+	if (end > st->file_sizes[file_num] || end < start) {
+		return 0;
+	}
+
+	*out_fd = st->fds[file_num];
+	*out_offset = (off_t)start;
+	return 1;
+}
+
+static float* load_f32_vec_from_st(const struct safetensors_data* st, const char* name)
+{
+	int fd = -1, rows = 0, cols = 0;
+	off_t off = 0;
+	if (!locate_bf16_tensor_info(st, name, &fd, &off, &rows, &cols)) {
+		return NULL;
+	}
+	const int n = rows * cols;
+	const size_t nbytes = (size_t)n * sizeof(uint16_t);
+	uint16_t* raw = (nbytes <= st->io_buf_bytes) ? st->io_buf : (uint16_t*)malloc(nbytes);
+	if (raw == NULL) {
+		return NULL;
+	}
+	if (!pread_full(fd, raw, nbytes, off)) {
+		if (raw != st->io_buf) {
+			free(raw);
+		}
+		return NULL;
+	}
+	float* out = (float*)xaligned_alloc(64, sizeof(float) * (size_t)n);
+	if (out != NULL) {
+		for (int i = 0; i < n; i++) {
+			out[i] = bf16tof(raw[i]);
+		}
+	}
+	if (raw != st->io_buf) {
+		free(raw);
+	}
+	return out;
+}
+
+static q4_matrix* load_q4_from_st(thread_pool* pl, const struct safetensors_data* st,
+				  const char* name)
+{
+	int fd = -1, rows = 0, cols = 0;
+	off_t off = 0;
+	if (!locate_bf16_tensor_info(st, name, &fd, &off, &rows, &cols)) {
+		return NULL;
+	}
+	q4_matrix* m = alloc_q4_matrix(rows, cols);
+	if (m == NULL) {
+		return NULL;
+	}
+
+	const size_t row_bytes = (size_t)cols * sizeof(uint16_t);
+	int max_chunk_rows = (int)(st->io_buf_bytes / row_bytes);
+	max_chunk_rows = (max_chunk_rows / 4) * 4;
+	if (max_chunk_rows < 4) {
+		max_chunk_rows = 4;
+	}
+
+	for (int r0 = 0; r0 < rows; r0 += max_chunk_rows) {
+		int cr = rows - r0;
+		if (cr > max_chunk_rows) {
+			cr = max_chunk_rows;
+		}
+		const size_t nbytes = (size_t)cr * row_bytes;
+		if (!pread_full(fd, st->io_buf, nbytes, off + (off_t)((size_t)r0 * row_bytes))) {
+			destroy_q4_matrix(m);
+			return NULL;
+		}
+		q4_quant_ctx ctx = {st->io_buf, m, r0, cr};
+		pool_dispatch(pl, quantize_q4_bf16_worker, &ctx, (cr + 3) / 4, 16,
+			      pl->prefill_threads);
+	}
+	return m;
+}
+
+static q8_matrix* load_q8_from_st(thread_pool* pl, const struct safetensors_data* st,
+				  const char* name)
+{
+	int fd = -1, rows = 0, cols = 0;
+	off_t off = 0;
+	if (!locate_bf16_tensor_info(st, name, &fd, &off, &rows, &cols)) {
+		return NULL;
+	}
+	q8_matrix* m = alloc_q8_matrix(rows, cols);
+	if (m == NULL) {
+		return NULL;
+	}
+
+	const size_t row_bytes = (size_t)cols * sizeof(uint16_t);
+	int max_chunk_rows = (int)(st->io_buf_bytes / row_bytes);
+	max_chunk_rows = (max_chunk_rows / 4) * 4;
+	if (max_chunk_rows < 4) {
+		max_chunk_rows = 4;
+	}
+
+	for (int r0 = 0; r0 < rows; r0 += max_chunk_rows) {
+		int cr = rows - r0;
+		if (cr > max_chunk_rows) {
+			cr = max_chunk_rows;
+		}
+		const size_t nbytes = (size_t)cr * row_bytes;
+		if (!pread_full(fd, st->io_buf, nbytes, off + (off_t)((size_t)r0 * row_bytes))) {
+			destroy_q8_matrix(m);
+			return NULL;
+		}
+		q8_quant_ctx ctx = {st->io_buf, m, r0, cr};
+		pool_dispatch(pl, quantize_q8_bf16_worker, &ctx, (cr + 3) / 4, 64,
+			      pl->prefill_threads);
+	}
+	return m;
+}
+
+static model* load_model_from_dir(const char* dirname, thread_pool* pl)
+{
 	my_errno = 0;
-
-	//Fail flag, we set this to true/1 if something goes wrong anywhere
 	uint8_t fail_flag = 0;
 
-	//Create some filenames
 	char* config_filename = astrocat(dirname, CONFIG_FILENAME);
 	char* model_filename = astrocat(dirname, MODEL_FILENAME);
 	char* index_filename = astrocat(dirname, INDEX_FILENAME);
@@ -1924,898 +2829,954 @@ model* load_model_from_dir(const char* dirname)
 		return NULL;
 	}
 
-	//Allocate a model struct
-	model* model = malloc(sizeof(struct model));
-	if (model == NULL) {
+	model* m = (model*)malloc(sizeof(struct model));
+	if (m == NULL) {
 		free(config_filename);
 		free(model_filename);
 		free(index_filename);
 		return NULL;
 	}
-	init_model(model);
+	init_model(m);
 
-	//Load the config file into the model struct
-	if (!load_config_json(model, config_filename)) {
-
-		//Tell calling code we couldn't find any model in this dir
+	if (!load_config_json(m, config_filename)) {
 		my_errno = ENOENT;
-
 		free(config_filename);
 		free(model_filename);
 		free(index_filename);
-		free(model);
+		free(m);
 		return NULL;
 	}
 
-
-	//Allocate and init an array of model_layer structs for the model weights
-	model->layers = (model_layer*)malloc(sizeof(model_layer) * model->num_layers);
-	if (model->layers == NULL) {
+	m->layers = (model_layer*)calloc((size_t)m->num_layers, sizeof(model_layer));
+	if (m->layers == NULL) {
 		free(config_filename);
 		free(model_filename);
 		free(index_filename);
-		free(model);
+		free(m);
 		return NULL;
 	}
-	for (int i = 0; i < model->num_layers; i++) {
-		init_model_layer(&model->layers[i]);
-	}
 
-
-	//Okaaaayyyy... this is where stuff gets complicated
-
-	//If we have an index file, we need to parse it and all of that fun junk
-	//and refer to it later on to properly dispatch our file access.  But if we
-	//*don't* have one, we fall back to reading from a single file for all weights.
-	//What follows is a little jank, but honestly it's the cleanest way I can think
-	//of to do this because dynamic data indirection and dispatch in C generally sucks
-
-
-	//First, check if we're dealing with a single model file or a bunch of shards and an index file, or if neither, fail
-	//Is this code extremely verbose and pedantic?  Yes, yes it is.
-	uint8_t have_index_file;
+	struct safetensors_data st;
+	memset(&st, 0, sizeof(st));
 
 	off_t index_size = get_filesize(index_filename);
 	off_t model_size = get_filesize(model_filename);
-
-	if (model_size < 1
-	    && index_size < 1) { // < 1 catches both 0 and -1 returns (empty or nonexistant files)
-
-		//Tell calling code we couldn't find any model in this dir
+	if (model_size < 1 && index_size < 1) {
 		my_errno = ENOENT;
-
 		fail_flag = 1;
-		goto fail; //Go straight to jai- I mean fail.  Do not pass go, do not collect $200.
+		goto fail;
 	}
 
-	if (index_size > 0) {
-		have_index_file = 1;
-	} else if (model_size > 0) {
-		have_index_file = 0;
+	st.have_index = (index_size > 0) ? 1 : 0;
+
+	st.io_buf_bytes = ST_IO_BUF_BYTES;
+	st.io_buf = (uint16_t*)xaligned_alloc(64, st.io_buf_bytes);
+	if (st.io_buf == NULL) {
+		fail_flag = 1;
+		goto fail;
 	}
 
-
-	//Then, define all of our stuff here, so we can do unified cleanup at the end
-	FILE** model_files =
-		NULL; //An array of FILE * that we grow/populate while we're reading the index JSON
-		      //In the case of not having an index file, it will contain exactly one FILE *
-	int num_model_files = 0; //Size of above (1, if no index file)
-	cJSON* index =
-		NULL; //The cJSON index structure.  When we read it in initially, it contains string
-	//filenames for each value.  But as we open the referenced files, we replace the
-	//strings with integer indices into our open file array for easy (lazy) lookup
-	//while loading our weights.  It's not really more performant because AFAIK cJSON
-	//just does linear search on the linked list anyway, but being able to just do
-	//cJSON_GetObjectItemCaseSensitive() and get an integer index back is very nice
-	cJSON** st_headers =
-		NULL; //Array of cJSON structures, one for each open file's safetensors header
-
-
-	//If we have an index file, load it and parse it
-	if (have_index_file) {
-
-		//Load the index
+	if (st.have_index) {
 		cJSON* json = parse_json_file(index_filename);
 		if (json == NULL) {
 			fail_flag = 1;
 			goto fail;
 		}
-
-		//Get the weight map out of it (which is all we care about)
-		index = cJSON_DetachItemFromObjectCaseSensitive(json, "weight_map");
+		st.index = cJSON_DetachItemFromObjectCaseSensitive(json, "weight_map");
 		cJSON_Delete(json);
-		if (index == NULL) {
+		if (st.index == NULL) {
 			fail_flag = 1;
 			goto fail;
 		}
 
-
-		//Go through the whole thing and open unique files as we find them, and replace the values with integer indices
-		cJSON* item = index->child;
+		cJSON* item = st.index->child;
 		while (item != NULL) {
-
-			//If we encounter a new file that we haven't converted to an index yet
 			if (cJSON_IsString(item)) {
-
-				//Bump the count and allocate space for another file pointer
-				//We use a temp pointer here, because if we don't and realloc() returns NULL, we leak the original block of memory
-				//Memory leaks are not very good, in case you were wondering
-				num_model_files++;
-				FILE** temp = realloc(model_files, sizeof(FILE*) * num_model_files);
-				if (temp == NULL) {
+				int idx = st.num_model_files;
+				int new_cnt = idx + 1;
+				int* fds = (int*)realloc(st.fds, sizeof(int) * new_cnt);
+				size_t* sizes =
+					(size_t*)realloc(st.file_sizes, sizeof(size_t) * new_cnt);
+				uint64_t* hsizes = (uint64_t*)realloc(st.header_sizes,
+								      sizeof(uint64_t) * new_cnt);
+				cJSON** hdrs =
+					(cJSON**)realloc(st.headers, sizeof(cJSON*) * new_cnt);
+				if (!fds || !sizes || !hsizes || !hdrs) {
 					fail_flag = 1;
 					goto fail;
 				}
-				model_files = temp;
+				st.fds = fds;
+				st.file_sizes = sizes;
+				st.header_sizes = hsizes;
+				st.headers = hdrs;
+				st.fds[idx] = -1;
+				st.file_sizes[idx] = 0;
+				st.header_sizes[idx] = 0;
+				st.headers[idx] = NULL;
+				st.num_model_files = new_cnt;
 
-				//Open the given file
-				//TODO: check this astrocat() call
 				char* filepath = astrocat(dirname, item->valuestring);
-				model_files[num_model_files - 1] = fopen(filepath, "rb");
+				int ok = (filepath != NULL)
+					 && open_safetensors_file(
+						 filepath, &st.fds[idx], &st.file_sizes[idx],
+						 &st.header_sizes[idx], &st.headers[idx]);
 				free(filepath);
-				if (model_files[num_model_files - 1] == NULL) {
+				if (!ok) {
 					fail_flag = 1;
 					goto fail;
 				}
 
-				//Walk through the entire list, and replace any string items with a matching valuestring with an integer index
-				//TODO: check the below strdup() call as well
-				char* filename = strdup(
-					item->valuestring); //We need to duplicate this because we're going to nuke it
-				item = index->child;
-				while (item != NULL) {
-
-					if (cJSON_IsString(item)) {
-						if (strcmp(filename, item->valuestring) == 0) {
-							char* key = strdup(item->string);
-							cJSON_ReplaceItemInObjectCaseSensitive(
-								index, key,
-								cJSON_CreateNumber(num_model_files
-										   - 1));
-							free(key);
-							item = index->child; //Start over every time to guarantee no dangling pointers, slightly inefficient, but I don't care
-							continue;
-						}
+				char* filename = strdup(item->valuestring);
+				cJSON* cur = st.index->child;
+				while (cur != NULL) {
+					if (cJSON_IsString(cur)
+					    && strcmp(filename, cur->valuestring) == 0) {
+						char* key = strdup(cur->string);
+						cJSON_ReplaceItemInObjectCaseSensitive(
+							st.index, key, cJSON_CreateNumber(idx));
+						free(key);
+						cur = st.index->child;
+						continue;
 					}
-
-					item = item->next;
+					cur = cur->next;
 				}
 				free(filename);
-
-				//Skip back to the beginning, and start over
-				item = index->child;
+				item = st.index->child;
 				continue;
 			}
-
 			item = item->next;
 		}
-
-	} else { //If we don't have an index file, just open the one stinking file
-
-		num_model_files = 1;
-		model_files = malloc(sizeof(FILE*));
-		model_files[0] = fopen(model_filename, "rb");
-		if (model_files[0] == NULL) {
+	} else {
+		st.num_model_files = 1;
+		st.fds = (int*)calloc(1, sizeof(int));
+		st.file_sizes = (size_t*)calloc(1, sizeof(size_t));
+		st.header_sizes = (uint64_t*)calloc(1, sizeof(uint64_t));
+		st.headers = (cJSON**)calloc(1, sizeof(cJSON*));
+		st.fds[0] = -1;
+		if (!open_safetensors_file(model_filename, &st.fds[0], &st.file_sizes[0],
+					   &st.header_sizes[0], &st.headers[0])) {
 			fail_flag = 1;
 			goto fail;
 		}
 	}
 
+	/* Keep worker pool awake during parallel quantization */
+	pool_set_active_spin(pl, pl->prefill_threads);
 
-	//Now that **that** is over with, load the JSON headers from all of our safetensors files
-	//Note that our loader function returns NULL on error
-	st_headers = malloc(sizeof(cJSON*) * num_model_files);
-	if (st_headers == NULL) {
-		fail_flag = 1;
-		goto fail;
-	}
-	for (int i = 0; i < num_model_files; i++) {
-		st_headers[i] = load_metadata_from_safetensors_file(model_files[i]);
-	}
-	for (int i = 0; i < num_model_files; i++) {
-		if (st_headers[i] == NULL) {
-			fail_flag = 1;
-			goto fail;
-		}
-	}
-
-
-	//Pack all of this crap into a struct so passing it around doesn't make me hate existing
-	struct safetensors_data st;
-	st.num_model_files = num_model_files;
-	st.index = index;
-	st.model_files = model_files;
-	st.headers = st_headers;
-	st.have_index = have_index_file;
-
-
-	//Load the one-off things (the embedding weights and final norm weights)
-	model->embedding_vectors = load_weights_from_safetensors(st, "model.embed_tokens.weight");
-	model->final_norm = load_weights_from_safetensors(st, "model.norm.weight");
-	if (model->embedding_vectors == NULL || model->final_norm == NULL) {
+	m->embedding_vectors = load_q8_from_st(pl, &st, "model.embed_tokens.weight");
+	m->final_norm = load_f32_vec_from_st(&st, "model.norm.weight");
+	if (m->embedding_vectors == NULL || m->final_norm == NULL) {
 		fail_flag = 1;
 		goto fail;
 	}
 
-	//Load the model layers
-	for (int i = 0; i < model->num_layers; i++) {
+	for (int i = 0; i < m->num_layers; i++) {
+		model_layer* layer = &m->layers[i];
+		char name[128];
 
-		//Get a layer from our array
-		model_layer* layer = &model->layers[i];
+		snprintf(name, sizeof(name), "model.layers.%d.input_layernorm.weight", i);
+		layer->input_norm = load_f32_vec_from_st(&st, name);
+		snprintf(name, sizeof(name), "model.layers.%d.self_attn.q_proj.weight", i);
+		layer->q = load_q4_from_st(pl, &st, name);
+		snprintf(name, sizeof(name), "model.layers.%d.self_attn.k_proj.weight", i);
+		layer->k = load_q4_from_st(pl, &st, name);
+		snprintf(name, sizeof(name), "model.layers.%d.self_attn.v_proj.weight", i);
+		layer->v = load_q4_from_st(pl, &st, name);
+		snprintf(name, sizeof(name), "model.layers.%d.self_attn.q_norm.weight", i);
+		layer->q_norm = load_f32_vec_from_st(&st, name);
+		snprintf(name, sizeof(name), "model.layers.%d.self_attn.k_norm.weight", i);
+		layer->k_norm = load_f32_vec_from_st(&st, name);
+		snprintf(name, sizeof(name), "model.layers.%d.self_attn.o_proj.weight", i);
+		layer->o = load_q4_from_st(pl, &st, name);
+		snprintf(name, sizeof(name), "model.layers.%d.post_attention_layernorm.weight", i);
+		layer->post_attention_norm = load_f32_vec_from_st(&st, name);
+		snprintf(name, sizeof(name), "model.layers.%d.mlp.up_proj.weight", i);
+		layer->up_proj = load_q4_from_st(pl, &st, name);
+		snprintf(name, sizeof(name), "model.layers.%d.mlp.gate_proj.weight", i);
+		layer->gate_proj = load_q4_from_st(pl, &st, name);
+		snprintf(name, sizeof(name), "model.layers.%d.mlp.down_proj.weight", i);
+		layer->down_proj = load_q4_from_st(pl, &st, name);
 
-		//Format weight names for this layer
-		char prefix[50];
-		snprintf(prefix, 50, "model.layers.%d", i);
-		char* suffixes[11] = {
-			//Le indicies (for convenience)
-			".input_layernorm.weight",	    //0
-			".self_attn.q_proj.weight",	    //1
-			".self_attn.k_proj.weight",	    //2
-			".self_attn.v_proj.weight",	    //3
-			".self_attn.q_norm.weight",	    //4
-			".self_attn.k_norm.weight",	    //5
-			".self_attn.o_proj.weight",	    //6
-			".post_attention_layernorm.weight", //7
-			".mlp.up_proj.weight",		    //8
-			".mlp.gate_proj.weight",	    //9
-			".mlp.down_proj.weight"		    //10
-		};
-		char* names[11];
-		for (int j = 0; j <= 10; j++) {
-			names[j] = astrocat(prefix, suffixes[j]);
-		}
-		for (int j = 0; j <= 10; j++) {
-			if (names[j] == NULL) {
-
-				//We need to clean up our names[] here, because that isn't in the general cleanup
-				for (int k = 0; k <= 10; k++) {
-					free(names[k]);
-				}
-
-				fail_flag = 1;
-				goto fail;
-			}
-		}
-
-
-		//Fill in all of the matrices for this layer
-		//This... is an ugly textwall, but it works and I'm not screwing with it
-		layer->input_norm = load_weights_from_safetensors(st, names[0]);
-		printf(".");
-		layer->q = create_qmatrix_and_destroy(load_weights_from_safetensors(st, names[1]),
-						      Q_GROUP_SIZE);
-		printf(".");
-		layer->k = create_qmatrix_and_destroy(load_weights_from_safetensors(st, names[2]),
-						      Q_GROUP_SIZE);
-		printf(".");
-		layer->v = create_qmatrix_and_destroy(load_weights_from_safetensors(st, names[3]),
-						      Q_GROUP_SIZE);
-		printf(".");
-		layer->q_norm = load_weights_from_safetensors(st, names[4]);
-		printf(".");
-		layer->k_norm = load_weights_from_safetensors(st, names[5]);
-		printf(".");
-		layer->o = create_qmatrix_and_destroy(load_weights_from_safetensors(st, names[6]),
-						      Q_GROUP_SIZE);
-		printf(".");
-		layer->post_attention_norm = load_weights_from_safetensors(st, names[7]);
-		printf(".");
-		layer->up_proj = create_qmatrix_and_destroy(
-			load_weights_from_safetensors(st, names[8]), Q_GROUP_SIZE);
-		printf(".");
-		layer->gate_proj = create_qmatrix_and_destroy(
-			load_weights_from_safetensors(st, names[9]), Q_GROUP_SIZE);
-		printf(".");
-		layer->down_proj = create_qmatrix_and_destroy(
-			load_weights_from_safetensors(st, names[10]), Q_GROUP_SIZE);
 		printf(".");
 
-		//Free all of the names since we're done with them
-		for (int k = 0; k <= 10; k++) {
-			free(names[k]);
-		}
-
-		//This looks ugly, I know, but I wanted the line to *not* be a mile long, soo... yeah
-		if (layer->input_norm == NULL || layer->q == NULL || layer->k == NULL
-		    || layer->v == NULL || layer->q_norm == NULL || layer->k_norm == NULL
-		    || layer->o == NULL || layer->post_attention_norm == NULL
-		    || layer->up_proj == NULL || layer->gate_proj == NULL
-		    || layer->down_proj == NULL) {
+		if (!layer->input_norm || !layer->q || !layer->k || !layer->v || !layer->q_norm
+		    || !layer->k_norm || !layer->o || !layer->post_attention_norm || !layer->up_proj
+		    || !layer->gate_proj || !layer->down_proj) {
 			fail_flag = 1;
 			goto fail;
 		}
 	}
-
 
 fail:
-	//Clean up things we allocated, and exit
-	//We jump here for failures too
+	pool_sleep_all(pl);
 
 	free(config_filename);
 	free(model_filename);
 	free(index_filename);
 
-	for (int i = 0; i < num_model_files; i++) {
-		if (model_files[i] != NULL) {
-			fclose(model_files[i]);
+	for (int i = 0; i < st.num_model_files; i++) {
+		if (st.fds && st.fds[i] >= 0) {
+			close(st.fds[i]);
+		}
+		if (st.headers && st.headers[i] != NULL) {
+			cJSON_Delete(st.headers[i]);
 		}
 	}
-	free(model_files);
+	free(st.io_buf);
+	free(st.fds);
+	free(st.file_sizes);
+	free(st.header_sizes);
+	free(st.headers);
+	cJSON_Delete(st.index);
 
-	cJSON_Delete(index);
-
-	if (st_headers != NULL) {
-		for (int i = 0; i < num_model_files; i++) {
-			cJSON_Delete(st_headers[i]);
-		}
-		free(st_headers);
-	}
-
-
-	//If someething bad happened, destroy the model struct too, and return NULL
 	if (fail_flag) {
-
-		//Destroy any and all allocated matrices for each layer
-		for (int i = 0; i < model->num_layers; i++) {
-			model_layer* layer = &model->layers[i];
-			destroy_matrix(layer->input_norm);
-			destroy_qmatrix(layer->q);
-			destroy_qmatrix(layer->k);
-			destroy_qmatrix(layer->v);
-			destroy_matrix(layer->q_norm);
-			destroy_matrix(layer->k_norm);
-			destroy_qmatrix(layer->o);
-			destroy_matrix(layer->post_attention_norm);
-			destroy_qmatrix(layer->up_proj);
-			destroy_qmatrix(layer->gate_proj);
-			destroy_qmatrix(layer->down_proj);
+		for (int i = 0; i < m->num_layers; i++) {
+			model_layer* layer = &m->layers[i];
+			free(layer->input_norm);
+			destroy_q4_matrix(layer->q);
+			destroy_q4_matrix(layer->k);
+			destroy_q4_matrix(layer->v);
+			free(layer->q_norm);
+			free(layer->k_norm);
+			destroy_q4_matrix(layer->o);
+			free(layer->post_attention_norm);
+			destroy_q4_matrix(layer->up_proj);
+			destroy_q4_matrix(layer->gate_proj);
+			destroy_q4_matrix(layer->down_proj);
 		}
-		free(model->layers);
-
-		destroy_matrix(model->embedding_vectors);
-		destroy_matrix(model->final_norm);
-
-		free(model);
-
+		free(m->layers);
+		destroy_q8_matrix(m->embedding_vectors);
+		free(m->final_norm);
+		free(m);
 		printf("fail!\n");
-
 		return NULL;
 	}
-	printf("done!\n");
 
-	//Else, if nothing went wrong (whew!) return the loaded model (yay!)
-	return model;
+	return m;
 }
-
 
 /*
 ================================================================================
-                                 Inference engine
+                                Inference Engine
 ================================================================================
 */
 
-
-//Little struct to pack logits/probabilities with their token IDs so we can
-//sort the logits, and still know what token ID they correspond to later
-typedef struct logit_pair logit_pair;
-struct logit_pair {
+typedef struct {
 	int id;
 	float logit;
-};
+} logit_pair;
 
-
-//Buffers and other junk we use for the inference computations, stored neatly in a persistient blob
-//Note: Most of the temp buffer matrices are column vectors now that we're doing KV caching
 struct inf_workspace {
+	int* token_buf;
+	int num_tokens;
+	int max_tokens;
 
-	//Buffer to store our context tokens in
-	//We don't really need to have token_buf, it's just really nice for debugging/testing
-	int* token_buf; //An array of token IDs
-	int num_tokens; //Current number of tokens in the buffer
-	int max_tokens; //The max number of tokens the array can hold (i.e. our context length)
+	/* Single-token decode buffers */
+	float* H;
+	float* H_buf;
+	float* Q;
+	float* K_tmp;
+	float* V_tmp;
+	float* head_out_concat;
+	float* logits;
+	block_q8_0* x_q8;
+	block_q8_dup* x_q8_dup;
+	block_q8_dup* mlp_q8_dup;
 
-	//Temporary matrices for the computations
-	matrix *H,
-		*H_buf; //Column vector for embedding vector and for between MHA and MLP, shape [hidden_dim, 1]
+	/* Batched prefill buffers (up to PREFILL_CHUNK tokens) */
+	float* H_batch;
+	float* H_norm_batch;
+	float* Q_batch;
+	float* K_batch;
+	float* V_batch;
+	float* attn_out_batch;
+	float* mlp_batch;
+	block_q8_pair* xp_batch;
 
-	matrix* Q; //Column vector for Q, computed from W_q * H.  Shape [head_dim * num_q, 1]
-	matrix* attn_scores; //Attention scores column vector, size is [num_tokens, 1], but we only use the
-	//first n elements when we have n tokens, and we trim the excess with mat_select()
-	matrix* head_out_concat; //The MHA output buffer (head outputs are stacked vertically)
-	matrix *mlp_buf, *activation_values; //MLP layer intermediate buffers
-	matrix* logits;			     //A column vector to hold our output logits
+	/* Per-thread attention score scratch: [max_threads * gqa * max_tokens] */
+	float* attn_scores_scratch;
 
-	//Our KV cache
-	//One matrix per model layer.  We slice up each matrix vertically to get our per-head matrices at each layer
-	//We allocate these to the full size of [num_kv * head_dim, max_tokens], but we trim it to the current context length (num_tokens)
-	//at runtime with mat_select() so we're only using what we need at the current inference step.  That way we save on heap churn.
-	matrix** k_cache;
-	matrix** v_cache;
+	/* Precomputed RoPE cos/sin tables: [max_tokens * (head_dim / 2)] */
+	float* rope_cos;
+	float* rope_sin;
 
-	//Array of logit/ID pairs, so that we can reorder them and keep track of what's what
-	//Same size as logits: model.vocab_size
-	//This is for the sampler
+	/* Contiguous FP16 KV cache per layer: [num_kv, max_tokens, head_dim] */
+	q_fp16_t** k_cache;
+	q_fp16_t** v_cache;
+
 	logit_pair* logits_buffer;
-
-	//PRNG state for our xorshift function
-	//also for the sampler
 	uint64_t xorshift_state;
+	thread_pool* pool;
 };
 
-
-//Create an inference workspace based on the loaded model and the desired context length
-//Returns an inference workspace object that must be destroyed later, or NULL on error
-//TODO: write a destructor function if you ever get around to it
-inf_workspace* create_inference_workspace(model* model, int num_tokens)
+static inf_workspace* create_inference_workspace(model* m, int max_tokens, thread_pool* pl)
 {
+	const int hidden_dim = m->hidden_dim;
+	const int head_dim = m->head_dim;
+	const int num_q = m->num_q;
+	const int num_kv = m->num_kv;
+	const int mlp_dim = m->mlp_dim;
+	const int num_layers = m->num_layers;
+	const int q_dim = head_dim * num_q;
+	const int kv_dim = head_dim * num_kv;
+	const int gqa = num_q / num_kv;
+	int max_k_dim = hidden_dim;
+	if (q_dim > max_k_dim) {
+		max_k_dim = q_dim;
+	}
+	if (mlp_dim > max_k_dim) {
+		max_k_dim = mlp_dim;
+	}
+	const int max_nb = (max_k_dim + 31) / 32;
 
-	//Conveninece vars so I don't have to type as much
-	const int hidden_dim = model->hidden_dim;
-	const int head_dim = model->head_dim;
-	const int num_q = model->num_q;
-	const int num_kv = model->num_kv;
-	const int mlp_dim = model->mlp_dim;
-	const int num_layers = model->num_layers;
-	const int q_stacked_dim = head_dim * num_q;
-	const int kv_stacked_dim = head_dim * num_kv;
-
-
-	//Allocate the workspace
-	inf_workspace* w = malloc(sizeof(inf_workspace));
+	inf_workspace* w = (inf_workspace*)calloc(1, sizeof(inf_workspace));
 	if (w == NULL) {
 		return NULL;
 	}
 
-	//Init parameters
-	w->max_tokens = num_tokens;
+	w->max_tokens = max_tokens;
 	w->num_tokens = 0;
-	w->xorshift_state = time(NULL); //Seed our PRNG from the current unix time
+	w->xorshift_state = (uint64_t)time(NULL);
+	w->pool = pl;
 
+	w->token_buf = (int*)malloc(sizeof(int) * (size_t)max_tokens);
+	w->H = (float*)xaligned_calloc(64, sizeof(float) * hidden_dim);
+	w->H_buf = (float*)xaligned_calloc(64, sizeof(float) * hidden_dim);
+	w->Q = (float*)xaligned_calloc(64, sizeof(float) * q_dim);
+	w->K_tmp = (float*)xaligned_calloc(64, sizeof(float) * kv_dim);
+	w->V_tmp = (float*)xaligned_calloc(64, sizeof(float) * kv_dim);
+	w->head_out_concat = (float*)xaligned_calloc(64, sizeof(float) * q_dim);
+	w->logits = (float*)xaligned_calloc(64, sizeof(float) * m->vocab_size);
+	w->x_q8 = (block_q8_0*)xaligned_calloc(64, sizeof(block_q8_0) * max_nb);
+	w->x_q8_dup = (block_q8_dup*)xaligned_calloc(64, sizeof(block_q8_dup) * max_nb);
+	w->mlp_q8_dup = (block_q8_dup*)xaligned_calloc(64, sizeof(block_q8_dup) * max_nb);
 
-	//Allocate our various one-off buffers
-	w->token_buf = malloc(sizeof(int) * num_tokens);
+	/* Pre-touch prefill scratch buffers with calloc to eliminate Turn-1 minor page faults */
+	w->H_batch = (float*)xaligned_calloc(64, sizeof(float) * PREFILL_CHUNK * hidden_dim);
+	w->H_norm_batch = (float*)xaligned_calloc(64, sizeof(float) * PREFILL_CHUNK * hidden_dim);
+	w->Q_batch = (float*)xaligned_calloc(64, sizeof(float) * PREFILL_CHUNK * q_dim);
+	w->K_batch = (float*)xaligned_calloc(64, sizeof(float) * PREFILL_CHUNK * kv_dim);
+	w->V_batch = (float*)xaligned_calloc(64, sizeof(float) * PREFILL_CHUNK * kv_dim);
+	w->attn_out_batch = (float*)xaligned_calloc(64, sizeof(float) * PREFILL_CHUNK * q_dim);
+	w->mlp_batch = (float*)xaligned_calloc(64, sizeof(float) * PREFILL_CHUNK * mlp_dim);
+	w->xp_batch = (block_q8_pair*)xaligned_calloc(64, sizeof(block_q8_pair)
+								  * (PREFILL_CHUNK / 2) * max_nb);
 
-	w->H = create_matrix(hidden_dim, 1);
-	w->H_buf = create_matrix(hidden_dim, 1);
+	w->attn_scores_scratch = (float*)xaligned_calloc(64, sizeof(float) * (size_t)pl->max_threads
+								     * gqa * max_tokens);
 
-	w->Q = create_matrix(q_stacked_dim, 1);
-	w->attn_scores = create_matrix(num_tokens, 1);
+	const int half = head_dim / 2;
+	w->rope_cos = (float*)xaligned_alloc(64, sizeof(float) * (size_t)max_tokens * half);
+	w->rope_sin = (float*)xaligned_alloc(64, sizeof(float) * (size_t)max_tokens * half);
 
-	w->head_out_concat = create_matrix(q_stacked_dim, 1);
+	w->logits_buffer = (logit_pair*)malloc(sizeof(logit_pair) * (size_t)m->vocab_size);
 
-	w->mlp_buf = create_matrix(mlp_dim, 1);
-	w->activation_values = create_matrix(mlp_dim, 1);
+	w->k_cache = (q_fp16_t**)calloc((size_t)num_layers, sizeof(q_fp16_t*));
+	w->v_cache = (q_fp16_t**)calloc((size_t)num_layers, sizeof(q_fp16_t*));
 
-	w->logits = create_matrix(model->embedding_vectors->rows, 1);
-	w->logits_buffer = malloc(sizeof(logit_pair) * model->embedding_vectors->rows);
-
-
-	//Boolean.  If true, we failed to allocate our KV caches and we want to free everything and bail
-	uint8_t fail_flag = 0;
-
-	//Allocate our KV cache pointer arrays
-	w->k_cache = malloc(sizeof(matrix*) * num_layers);
-	w->v_cache = malloc(sizeof(matrix*) * num_layers);
-	if (w->k_cache == NULL || w->v_cache == NULL) {
-		free(w->k_cache);
-		free(w->v_cache);
-		fail_flag = 1;
-	}
-
-	//If we didn't fail to allocate the pointer arrays, try to allocate all of the matrices for the KV cache
-	else {
-
-		for (int i = 0; i < num_layers; i++) {
-			w->k_cache[i] = create_matrix(kv_stacked_dim, num_tokens);
-			w->v_cache[i] = create_matrix(kv_stacked_dim, num_tokens);
-		}
-
-		//Look through and see if anything failed, and if it did, clean up and set fail flag
-		for (int i = 0; i < num_layers; i++) {
-			if (w->k_cache[i] == NULL || w->v_cache[i] == NULL) {
-
-				for (int i = 0; i < num_layers; i++) {
-					destroy_matrix(w->k_cache[i]);
-					destroy_matrix(w->v_cache[i]);
-				}
-
-				free(w->k_cache);
-				free(w->v_cache);
-
-				fail_flag = 1;
-
-				break;
-			}
-		}
-	}
-
-
-	//Did anything fail?
-	if (w->token_buf == NULL || w->H == NULL || w->H_buf == NULL || w->Q == NULL
-	    || w->attn_scores == NULL || w->head_out_concat == NULL || w->mlp_buf == NULL
-	    || w->activation_values == NULL || w->logits == NULL || w->logits_buffer == NULL
-	    || fail_flag) {
-		free(w->token_buf);
-		destroy_matrix(w->H);
-		destroy_matrix(w->H_buf);
-		destroy_matrix(w->Q);
-		destroy_matrix(w->attn_scores);
-		destroy_matrix(w->head_out_concat);
-		destroy_matrix(w->mlp_buf);
-		destroy_matrix(w->activation_values);
-		destroy_matrix(w->logits);
-		free(w->logits_buffer);
-		free(w);
+	if (!w->token_buf || !w->H || !w->H_buf || !w->Q || !w->K_tmp || !w->V_tmp
+	    || !w->head_out_concat || !w->logits || !w->x_q8 || !w->x_q8_dup || !w->mlp_q8_dup
+	    || !w->H_batch || !w->H_norm_batch || !w->Q_batch || !w->K_batch || !w->V_batch
+	    || !w->attn_out_batch || !w->mlp_batch || !w->xp_batch || !w->attn_scores_scratch
+	    || !w->rope_cos || !w->rope_sin || !w->logits_buffer || !w->k_cache || !w->v_cache) {
 		return NULL;
+	}
+
+	const size_t kv_elems = (size_t)num_kv * (size_t)max_tokens * (size_t)head_dim;
+	for (int i = 0; i < num_layers; i++) {
+		w->k_cache[i] = (q_fp16_t*)xaligned_calloc(64, kv_elems * sizeof(q_fp16_t));
+		w->v_cache[i] = (q_fp16_t*)xaligned_calloc(64, kv_elems * sizeof(q_fp16_t));
+		if (w->k_cache[i] == NULL || w->v_cache[i] == NULL) {
+			return NULL;
+		}
+	}
+
+	/* Precompute RoPE frequencies and cos/sin tables once */
+	float inv_freq[half];
+	for (int i = 0; i < half; i++) {
+		inv_freq[i] = powf(m->rope_theta, ((float)(-i * 2)) / (float)head_dim);
+	}
+	for (int pos = 0; pos < max_tokens; pos++) {
+		float* cr = w->rope_cos + (size_t)pos * half;
+		float* sr = w->rope_sin + (size_t)pos * half;
+		for (int i = 0; i < half; i++) {
+			float angle = (float)pos * inv_freq[i];
+			cr[i] = cosf(angle);
+			sr[i] = sinf(angle);
+		}
 	}
 
 	return w;
 }
 
+/* Fused decode worker: QK-Norm + RoPE + FP16 KV store + GQA Attention + Online Q8_dup quant */
+typedef struct {
+	float* Q;
+	float* K_tmp;
+	const float* V_tmp;
+	const float* q_norm;
+	const float* k_norm;
+	const float* cos_row;
+	const float* sin_row;
+	q_fp16_t* k_cache;
+	q_fp16_t* v_cache;
+	float* head_out;
+	block_q8_dup* out_q8;
+	float* scores_scratch;
+	int num_kv;
+	int gqa;
+	int head_dim;
+	int max_tokens;
+	int pos;
+	int seq_len;
+	float eps;
+	float scale;
+	int direct_quant;
+} decode_attn_ctx;
 
-//Comparison function for qsort()
-//We want to sort the items in descending order, that is, the largest values
-//are at the start of the array and the smallest ones are at the end.
-//Also, we intentionally crap out on Infinity/NaN or whatever other IEEE 754 weirdness that could
-//cause a value to be neither less than, greater than, or equal to another value.
-//It shouldn't even be possible to see that kind of junk here, and I want it to explode loudly
-//if any of that somehow winds up in the logits, rather than silently produce downstream weirdness
-int compare_logits(const void* p1, const void* p2)
+static void decode_attn_worker(void* arg, int s, int e, int tid)
 {
-	logit_pair* a = (logit_pair*)p1;
-	logit_pair* b = (logit_pair*)p2;
+	decode_attn_ctx* c = (decode_attn_ctx*)arg;
+	const int gqa = c->gqa;
+	const int head_dim = c->head_dim;
+	const int max_tokens = c->max_tokens;
+	const int group_dim = gqa * head_dim;
+	float* scores = c->scores_scratch + (size_t)tid * gqa * max_tokens;
+
+	for (int kv_h = s; kv_h < e; kv_h++) {
+		const size_t kv_base = (size_t)kv_h * max_tokens * head_dim;
+		const size_t q_off = (size_t)kv_h * group_dim;
+
+		/* 1. QK-Norm + RoPE for this KV head and its GQA Q heads (hot in L1!) */
+		float* kh = c->K_tmp + (size_t)kv_h * head_dim;
+		rmsnorm_f32(kh, kh, c->k_norm, head_dim, c->eps);
+		apply_rope_head(kh, c->cos_row, c->sin_row, head_dim);
+
+		const size_t dst_off = kv_base + (size_t)c->pos * head_dim;
+		store_f32_to_kv(c->k_cache + dst_off, kh, head_dim);
+		store_f32_to_kv(c->v_cache + dst_off, c->V_tmp + (size_t)kv_h * head_dim, head_dim);
+
+		for (int g = 0; g < gqa; g++) {
+			float* qh = c->Q + q_off + (size_t)g * head_dim;
+			rmsnorm_f32(qh, qh, c->q_norm, head_dim, c->eps);
+			apply_rope_head(qh, c->cos_row, c->sin_row, head_dim);
+		}
+
+		/* 2. GQA attention */
+		float* og = c->head_out + q_off;
+		attention_gqa_group(c->Q + q_off, c->k_cache + kv_base, c->v_cache + kv_base, og,
+				    scores, gqa, c->seq_len, head_dim, c->scale);
+
+		/* 3. Online Q8_dup quantization in parallel while output is still in L1! */
+		if (c->direct_quant) {
+			quantize_f32_to_q8_dup(og, c->out_q8 + (size_t)kv_h * (group_dim / 32),
+					       group_dim);
+		}
+	}
+}
+
+typedef struct {
+	const float* Q_batch;
+	const q_fp16_t* k_cache;
+	const q_fp16_t* v_cache;
+	float* attn_out_batch;
+	float* scores_scratch;
+	int B;
+	int start_pos;
+	int num_kv;
+	int gqa;
+	int head_dim;
+	int q_dim;
+	int max_tokens;
+	float scale;
+} prefill_attn_ctx;
+
+static void prefill_attn_worker(void* arg, int s, int e, int tid)
+{
+	prefill_attn_ctx* c = (prefill_attn_ctx*)arg;
+	const int num_kv = c->num_kv;
+	const int gqa = c->gqa;
+	const int head_dim = c->head_dim;
+	const int max_tokens = c->max_tokens;
+	const int q_dim = c->q_dim;
+	float* scores = c->scores_scratch + (size_t)tid * gqa * max_tokens;
+
+	for (int task = s; task < e; task++) {
+		const int t = task / num_kv;
+		const int kv_h = task % num_kv;
+		const int seq_len = c->start_pos + t + 1;
+		const size_t kv_off = (size_t)kv_h * max_tokens * head_dim;
+		const size_t q_off = (size_t)t * q_dim + (size_t)kv_h * gqa * head_dim;
+		attention_gqa_group(c->Q_batch + q_off, c->k_cache + kv_off, c->v_cache + kv_off,
+				    c->attn_out_batch + q_off, scores, gqa, seq_len, head_dim,
+				    c->scale);
+	}
+}
+
+/* Prefill parallel QK-Norm + RoPE + KV Cache store */
+typedef struct {
+	float* Q_batch;
+	float* K_batch;
+	const float* V_batch;
+	const float* q_norm;
+	const float* k_norm;
+	const float* rope_cos;
+	const float* rope_sin;
+	q_fp16_t* k_cache;
+	q_fp16_t* v_cache;
+	int start_pos;
+	int num_q;
+	int num_kv;
+	int head_dim;
+	int max_tokens;
+	float eps;
+} prefill_qk_ctx;
+
+static void prefill_qk_worker(void* arg, int s, int e, int tid)
+{
+	(void)tid;
+	prefill_qk_ctx* c = (prefill_qk_ctx*)arg;
+	const int head_dim = c->head_dim;
+	const int half = head_dim / 2;
+	const int q_dim = c->num_q * head_dim;
+	const int kv_dim = c->num_kv * head_dim;
+
+	for (int t = s; t < e; t++) {
+		const int pos = c->start_pos + t;
+		const float* cos_row = c->rope_cos + (size_t)pos * half;
+		const float* sin_row = c->rope_sin + (size_t)pos * half;
+		float* qt = c->Q_batch + (size_t)t * q_dim;
+		float* kt = c->K_batch + (size_t)t * kv_dim;
+		const float* vt = c->V_batch + (size_t)t * kv_dim;
+
+		for (int h = 0; h < c->num_q; h++) {
+			float* qh = qt + (size_t)h * head_dim;
+			rmsnorm_f32(qh, qh, c->q_norm, head_dim, c->eps);
+			apply_rope_head(qh, cos_row, sin_row, head_dim);
+		}
+		for (int h = 0; h < c->num_kv; h++) {
+			float* kh = kt + (size_t)h * head_dim;
+			rmsnorm_f32(kh, kh, c->k_norm, head_dim, c->eps);
+			apply_rope_head(kh, cos_row, sin_row, head_dim);
+
+			const size_t dst_off = ((size_t)h * c->max_tokens + (size_t)pos) * head_dim;
+			store_f32_to_kv(c->k_cache + dst_off, kh, head_dim);
+			store_f32_to_kv(c->v_cache + dst_off, vt + (size_t)h * head_dim, head_dim);
+		}
+	}
+}
+
+/* Comparison for sorting top-k logits descending */
+static int compare_logits(const void* p1, const void* p2)
+{
+	const logit_pair* a = (const logit_pair*)p1;
+	const logit_pair* b = (const logit_pair*)p2;
 	if (a->logit > b->logit) {
 		return -1;
-	}
-	if (a->logit == b->logit) {
-		return 0;
 	}
 	if (a->logit < b->logit) {
 		return 1;
 	}
-	assert(0);
+	return 0;
 }
 
-
-//Sample the logits based on the parameters provided with the model, and select a new token
-//Note: We clobber the logits matrix, so store a copy if you need to keep the originals
-//TODO: Comment this code better because it's kind of terse as is
-int sample_logits(model* m, inf_workspace* w, matrix* logits)
+/* Single-pass Top-K + Top-P + Min-P sampler */
+static int sample_logits(model* m, inf_workspace* w, float* logits)
 {
+	const int n = m->vocab_size;
 
-	assert(logits->cols == 1);
-
-	//Apply temperature to the logits
-	mat_mul_scalar(logits, 1.0f / m->temperature);
-
-
-	//Apply repitition penalty
-
-	//Make sure we don't try to look back beyond the start of the token buffer, because that would be silly
-	int start_idx;
-	if (w->num_tokens > m->penalty_window) {
-		start_idx = w->num_tokens - m->penalty_window;
-	} else {
-		start_idx = 0;
-	}
-
-	//Go through the buffer and apply the penalties
+	/* Apply repetition penalty */
+	int start_idx =
+		(w->num_tokens > m->penalty_window) ? (w->num_tokens - m->penalty_window) : 0;
 	for (int i = start_idx; i < w->num_tokens; i++) {
-
-		float* logit = mat_rowcol(logits, w->token_buf[i], 0);
-
-		//Yeah, I know these bounds miss zero
-		//We don't have to do anything if it's zero anyway
-		if (*logit > 0) {
-			*logit /= m->rep_penalty;
-		}
-		if (*logit < 0) {
-			*logit *= m->rep_penalty;
+		float* l = &logits[w->token_buf[i]];
+		if (*l > 0.0f) {
+			*l /= m->rep_penalty;
+		} else if (*l < 0.0f) {
+			*l *= m->rep_penalty;
 		}
 	}
 
+	/* Greedy argmax if temperature == 0 */
+	if (m->temperature <= 0.0f) {
+		int best = 0;
+		float best_v = logits[0];
+		for (int i = 1; i < n; i++) {
+			if (logits[i] > best_v) {
+				best_v = logits[i];
+				best = i;
+			}
+		}
+		return best;
+	}
 
-	//Assemble our logits into the logit buffer
-	{
-		float* ldata = logits->data;
-		const int lstride = logits->row_stride;
-		for (int i = 0; i < logits->rows; i++) {
-			w->logits_buffer[i].logit = ldata[i * lstride];
-			w->logits_buffer[i].id = i;
+	const float inv_temp = 1.0f / m->temperature;
+	int k = m->top_k;
+	if (k > n) {
+		k = n;
+	}
+	if (k < 1) {
+		k = 1;
+	}
+
+	/* Single-pass top-k selection (scans vocab ONCE instead of k times) */
+	logit_pair* top = w->logits_buffer;
+	float min_v = FLT_MAX;
+	int min_idx = 0;
+
+	for (int i = 0; i < k; i++) {
+		float v = logits[i] * inv_temp;
+		top[i].id = i;
+		top[i].logit = v;
+		if (v < min_v) {
+			min_v = v;
+			min_idx = i;
 		}
 	}
 
-	//If we get here an the top-k is something ridiculous, clip it to vocab_size
-	if (m->top_k > m->vocab_size) {
-		m->top_k = m->vocab_size;
-	}
-
-	//Keep only the top-k by partial selection (was: qsort of the whole
-	//151936-entry vocab). Only the first top_k entries end up sorted,
-	//which is all the sampling code below ever looks at.
-	{
-		const int n = logits->rows;
-		const int k = m->top_k;
-		logit_pair* buf = w->logits_buffer;
-		for (int i = 0; i < k; i++) {
-			int best = i;
-			for (int j = i + 1; j < n; j++) {
-				if (buf[j].logit > buf[best].logit) {
-					best = j;
+	for (int i = k; i < n; i++) {
+		float v = logits[i] * inv_temp;
+		if (v > min_v) {
+			top[min_idx].id = i;
+			top[min_idx].logit = v;
+			float new_min = top[0].logit;
+			int new_idx = 0;
+			for (int j = 1; j < k; j++) {
+				if (top[j].logit < new_min) {
+					new_min = top[j].logit;
+					new_idx = j;
 				}
 			}
-			logit_pair tmp = buf[i];
-			buf[i] = buf[best];
-			buf[best] = tmp;
+			min_v = new_min;
+			min_idx = new_idx;
 		}
-		//Sort just the kept prefix for the top-p cumulative walk.
-		qsort(buf, k, sizeof(logit_pair), compare_logits);
 	}
 
+	qsort(top, (size_t)k, sizeof(logit_pair), compare_logits);
 
-	//Copy the top k logits back into a column vector
-	//We can reuse some space in the logits vector because we don't need its contents anymore, so let's do that
-	//Note: Don't forget about the logit_buf!  We'll refer to it at the end to figure out what token we actually want to pick.
-	matrix kept_logits = mat_select(logits, m->top_k, 1, 0, 0);
-	for (int i = 0; i < m->top_k; i++) {
-		*mat_rowcol(&kept_logits, i, 0) = w->logits_buffer[i].logit;
+	/* Softmax over top-k */
+	float probs[k];
+	float max_l = top[0].logit;
+	double sum = 0.0;
+	for (int i = 0; i < k; i++) {
+		probs[i] = expf(top[i].logit - max_l);
+		sum += (double)probs[i];
+	}
+	float inv_sum = (float)(1.0 / sum);
+	for (int i = 0; i < k; i++) {
+		probs[i] *= inv_sum;
 	}
 
-
-	//Softmax our top k logits
-	column_vector_softmax(&kept_logits);
-
-
-	//Now, do the top-p sampling
-	double mass = 0;
-	int i; //Declare here, because we need to know where we stopped
-	for (i = 0; (mass < m->top_p) && (i < m->top_k); i++) {
-		mass += *mat_rowcol(&kept_logits, i, 0);
+	/* Top-p cutoff */
+	double mass = 0.0;
+	int kept = 0;
+	for (kept = 0; kept < k && mass < (double)m->top_p; kept++) {
+		mass += (double)probs[kept];
+	}
+	if (kept == 0) {
+		kept = 1;
 	}
 
-	//Make sure we at least keep *one*
-	if (i == 0) {
-		i++;
+	/* Renormalize */
+	sum = 0.0;
+	for (int i = 0; i < kept; i++) {
+		sum += (double)probs[i];
+	}
+	inv_sum = (float)(1.0 / sum);
+	for (int i = 0; i < kept; i++) {
+		probs[i] *= inv_sum;
 	}
 
-	//Discard the top-p tail
-	//TODO: you don't have to use a temporary here... why *did* you use a temporary here?
-	matrix temp = kept_logits;
-	kept_logits = mat_select(&temp, i, 1, 0, 0);
-
-
-	//Normalize the remaining probabilities into a proper distribution
-	column_vector_probnorm(&kept_logits);
-
-
-	//Do the min-p sampling by walking backard through the values and finding the first one that doesn't get clipped by min-p
-	//TODO: What the heck does this actually do?  Not super important because it's basically disabled by the sampling parameters
-	//      by default but uhh... what even is this?
-	double p = *mat_rowcol(&kept_logits, 0, 0) * m->min_p;
-	for (i = kept_logits.rows - 1; (*mat_rowcol(&kept_logits, i, 0) < p) && (i > 0); i--) {
+	/* Min-p cutoff */
+	double p_cut = (double)probs[0] * (double)m->min_p;
+	int last = kept - 1;
+	while (last > 0 && (double)probs[last] < p_cut) {
+		last--;
 	}
-	i++; //Step forward one, because i will be one too far back after the loop ends
-	temp = kept_logits;
-	kept_logits = mat_select(&temp, i, 1, 0, 0);
+	kept = last + 1;
 
+	/* Renormalize again */
+	sum = 0.0;
+	for (int i = 0; i < kept; i++) {
+		sum += (double)probs[i];
+	}
+	inv_sum = (float)(1.0 / sum);
+	for (int i = 0; i < kept; i++) {
+		probs[i] *= inv_sum;
+	}
 
-	//Normalize our kept probabilities again
-	column_vector_probnorm(&kept_logits);
-
-
-	//Generate a high-quality random number between 0 and 1
 	uint64_t random_int = xorshift64(&w->xorshift_state);
-	double random_double = ((double)random_int) / ((double)0xFFFFFFFFFFFFFFFF);
-
-	//Lazily clamp to sane bounds rather than getting the numerics right in the first place
-	if (random_double > 0.9999999999) {
-		random_double = 0.9999999999;
+	double r = (double)random_int / (double)0xFFFFFFFFFFFFFFFFULL;
+	if (r > 0.9999999999) {
+		r = 0.9999999999;
 	}
-	if (random_double < 0.0000000001) {
-		random_double = 0.0000000001;
+	if (r < 0.0000000001) {
+		r = 0.0000000001;
 	}
 
-
-	//Select a logit!
-	mass = 0;
-	i = 0;
-	while (i < kept_logits.rows && mass < random_double) {
-		mass += *mat_rowcol(&kept_logits, i, 0);
-		i++;
+	mass = 0.0;
+	int chosen = 0;
+	while (chosen < kept && mass < r) {
+		mass += (double)probs[chosen];
+		chosen++;
 	}
-	i--; //Step back one, because after the loop terminates, we're pointing one too far forward
-
-	//And we use the logit buffer again here, because we need to figure out what token ID to return
-	return w->logits_buffer[i].id;
+	if (chosen > 0) {
+		chosen--;
+	}
+	return top[chosen].id;
 }
 
-
-//Given a model, an inference workspace, and a new token, update our KV caches, and if desired, output a new token
-//If we don't have any more space in the context, we return -1
-//Else, if we are not asked to generate a new token, we return 0
-//Else, we return the new token ID (which could be any token ID, including 0)
-int process_inference_for_token(model* model, inf_workspace* w, int token, uint8_t generate_token)
+/* Final RMSNorm + LM Head Q8_0 GEMV + Sampling */
+static int compute_logits_and_sample(model* m, inf_workspace* w)
 {
+	thread_pool* pl = w->pool;
+	rmsnorm_f32(w->H, w->H, m->final_norm, m->hidden_dim, m->rms_epsilon);
+	quantize_f32_to_q8_0(w->H, w->x_q8, m->hidden_dim);
 
-	//Conveninece vars so I don't have to type as much
-	const int hidden_dim = model->hidden_dim;
-	const int head_dim = model->head_dim;
-	const int num_q = model->num_q;
-	const int num_kv = model->num_kv;
-	const int mlp_dim = model->mlp_dim;
-	const int num_layers = model->num_layers;
-	const int q_stacked_dim = head_dim * num_q;
-	const int kv_stacked_dim = head_dim * num_kv;
+	gemv_q8_ctx lctx = {m->embedding_vectors, w->x_q8, w->logits};
+	pool_dispatch(pl, gemv_q8_worker, &lctx, m->embedding_vectors->n_quads, 128,
+		      pl->decode_threads);
 
+	return sample_logits(m, w, w->logits);
+}
 
-	//First, do we have space for this token?
-	if (w->num_tokens == w->max_tokens) {
-		return -1; //Womp womp, buffer full
+/* Single-token decode forward pass */
+static int decode_token(model* m, inf_workspace* w, int token, uint8_t generate_token)
+{
+	const int hidden_dim = m->hidden_dim;
+	const int head_dim = m->head_dim;
+	const int num_q = m->num_q;
+	const int num_kv = m->num_kv;
+	const int mlp_dim = m->mlp_dim;
+	const int num_layers = m->num_layers;
+	const int q_dim = head_dim * num_q;
+	const int gqa = num_q / num_kv;
+	const int direct_attn_quant = ((gqa * head_dim) % 32 == 0);
+	const int mlp_blocks = (mlp_dim + 31) / 32;
+	const float attn_scale = 1.0f / sqrtf((float)head_dim);
+	thread_pool* pl = w->pool;
+	const int nt = pl->decode_threads;
+
+	if (w->num_tokens >= w->max_tokens) {
+		return -1;
 	}
 
-	//If we do, add it to the buffer
-	w->num_tokens++;
-	w->token_buf[w->num_tokens - 1] = token;
+	const int pos = w->num_tokens;
+	w->token_buf[pos] = token;
+	w->num_tokens = pos + 1;
+	const int seq_len = w->num_tokens;
 
+	q8_embedding_lookup(m->embedding_vectors, token, w->H);
 
-	//Step 0: Get our embedding vector for this token
-	mat_transpose(model->embedding_vectors);
-	matrix embed_vec = mat_select(model->embedding_vectors, hidden_dim, 1, 0, token);
-	matcpy(w->H, &embed_vec);
-	mat_transpose(model->embedding_vectors);
+	const int half = head_dim / 2;
+	const float* cos_row = w->rope_cos + (size_t)pos * half;
+	const float* sin_row = w->rope_sin + (size_t)pos * half;
 
+	for (int l = 0; l < num_layers; l++) {
+		model_layer* layer = &m->layers[l];
 
-	//For each layer of the model
-	for (int layer_num = 0; layer_num < num_layers; layer_num++) {
+		/* 1. Pre-attn RMSNorm + Q8_dup activation quant */
+		rmsnorm_f32(w->H_buf, w->H, layer->input_norm, hidden_dim, m->rms_epsilon);
+		quantize_f32_to_q8_dup(w->H_buf, w->x_q8_dup, hidden_dim);
 
+		/* 2. Fused QKV projection (1 dispatch) */
+		gemv_qkv_ctx qkv_ctx = {layer->q, layer->k, layer->v, w->x_q8_dup,
+					w->Q,	  w->K_tmp, w->V_tmp};
+		const int total_qkv_quads =
+			layer->q->n_quads + layer->k->n_quads + layer->v->n_quads;
+		pool_dispatch(pl, gemv_qkv_worker, &qkv_ctx, total_qkv_quads, 16, nt);
 
-		//Get a layer and KV cache
-		model_layer* layer = &model->layers[layer_num];
-		matrix k_cache =
-			mat_select(w->k_cache[layer_num], kv_stacked_dim, w->num_tokens, 0, 0);
-		matrix v_cache =
-			mat_select(w->v_cache[layer_num], kv_stacked_dim, w->num_tokens, 0, 0);
-
-
-		//Step 1: RMSNorm H into H_buf
-		matcpy(w->H_buf, w->H); //Copy for residual
-		column_vector_rmsnorm(w->H_buf, layer->input_norm, model->rms_epsilon);
-
-
-		//Note:
-		//Steps 2 and 3 just deal with column vectors; Q is a column vector
-		//and we're just populating the latest column in the KV cache matrices
-
-		//Step 2: QKV projections
-		qmat_mul_mat(layer->q, w->H_buf, w->Q);
-		matrix k_col = mat_select(&k_cache, kv_stacked_dim, 1, 0, w->num_tokens - 1);
-		qmat_mul_mat(layer->k, w->H_buf, &k_col);
-		matrix v_col = mat_select(&v_cache, kv_stacked_dim, 1, 0, w->num_tokens - 1);
-		qmat_mul_mat(layer->v, w->H_buf, &v_col);
-
-
-		//Step 3: QK norm and RoPE
-
-		//Do the Q heads
-		for (int head = 0; head < num_q; head++) {
-			matrix head_slice = mat_select(w->Q, head_dim, 1, head_dim * head, 0);
-			column_vector_rmsnorm(&head_slice, layer->q_norm, model->rms_epsilon);
-			matrix_rope_twist(&head_slice, w->num_tokens - 1, model->rope_theta);
+		/* 3. Fused QK-Norm + RoPE + FP16 KV Store + GQA Attention + Online Q8_dup quant */
+		decode_attn_ctx actx = {w->Q,
+					w->K_tmp,
+					w->V_tmp,
+					layer->q_norm,
+					layer->k_norm,
+					cos_row,
+					sin_row,
+					w->k_cache[l],
+					w->v_cache[l],
+					w->head_out_concat,
+					w->x_q8_dup,
+					w->attn_scores_scratch,
+					num_kv,
+					gqa,
+					head_dim,
+					w->max_tokens,
+					pos,
+					seq_len,
+					m->rms_epsilon,
+					attn_scale,
+					direct_attn_quant};
+		pool_dispatch(pl, decode_attn_worker, &actx, num_kv, 1, nt);
+		if (!direct_attn_quant) {
+			quantize_f32_to_q8_dup(w->head_out_concat, w->x_q8_dup, q_dim);
 		}
 
-		//And now the K heads
-		for (int head = 0; head < num_kv; head++) {
-			matrix head_slice = mat_select(&k_col, head_dim, 1, head_dim * head, 0);
-			column_vector_rmsnorm(&head_slice, layer->k_norm, model->rms_epsilon);
-			matrix_rope_twist(&head_slice, w->num_tokens - 1, model->rope_theta);
-		}
+		/* 4. O-proj + fused residual add into H */
+		gemv_q4_ctx octx = {layer->o, w->x_q8_dup, w->H, 1};
+		pool_dispatch(pl, gemv_q4_worker, &octx, layer->o->n_quads, 16, nt);
 
+		/* 5. Post-attn RMSNorm + fused dual-read Up/Gate/SwiGLU + Online Q8_dup quant */
+		rmsnorm_f32(w->H_buf, w->H, layer->post_attention_norm, hidden_dim, m->rms_epsilon);
+		quantize_f32_to_q8_dup(w->H_buf, w->x_q8_dup, hidden_dim);
+		gemv_swiglu_quant_ctx sctx = {layer->up_proj, layer->gate_proj, w->x_q8_dup,
+					      w->mlp_q8_dup};
+		pool_dispatch(pl, gemv_swiglu_quant_worker, &sctx, mlp_blocks, 2, nt);
 
-		//Step 4: MHA
-		for (int head_num = 0; head_num < num_q; head_num++) {
-
-			//Step 4a: Get our per-head slices of things
-			const int kv_head_num = (head_num * num_kv) / num_q;
-			matrix q_head = mat_select(w->Q, head_dim, 1, head_dim * head_num, 0);
-			matrix k_head = mat_select(&k_cache, head_dim, w->num_tokens,
-						   head_dim * kv_head_num, 0);
-			matrix v_head = mat_select(&v_cache, head_dim, w->num_tokens,
-						   head_dim * kv_head_num, 0);
-			matrix attn_scores = mat_select(w->attn_scores, w->num_tokens, 1, 0, 0);
-			matrix head_out =
-				mat_select(w->head_out_concat, head_dim, 1, head_dim * head_num, 0);
-
-			//Step 4b: Compute attention scores
-			mat_transpose(&k_head); //Transpose K so we can do K^T * Q
-			mat_mul_mat(&k_head, &q_head, &attn_scores); //Do K^T * Q
-			mat_mul_scalar(&attn_scores,
-				       1.0f / sqrtf(head_dim)); //Divide by sqrt(head_dim)
-			column_vector_softmax(&attn_scores);	//Softmax
-
-			//Step 4c: Compute head output
-			mat_mul_mat(&v_head, &attn_scores, &head_out);
-		}
-
-
-		//Step 5: Project MHA output back into hidden_dim space
-		qmat_mul_mat(layer->o, w->head_out_concat, w->H_buf);
-
-		//Step 6: Add residual
-		mat_add_mat(w->H, w->H_buf);
-		matcpy(w->H_buf, w->H); //Keep an extra copy for the post-MLP residual
-
-		//Step 7: Normalize post-MHA and pre-MLP
-		column_vector_rmsnorm(w->H_buf, layer->post_attention_norm, model->rms_epsilon);
-
-		//Step 8: Project up into MLP space
-		qmat_mul_mat(layer->up_proj, w->H_buf, w->mlp_buf);
-
-		//Step 9: Get activation weights
-		qmat_mul_mat(layer->gate_proj, w->H_buf, w->activation_values);
-		{
-			float* adata = w->activation_values->data;
-			const int astride = w->activation_values->row_stride;
-			const int arows = w->activation_values->rows;
-			for (int i = 0; i < arows; i++) {
-				float v = adata[i * astride];
-				adata[i * astride] = swish(v);
-			}
-		}
-
-		//Step 10: Apply activation weights
-		mat_mul_mat_elementwise(w->mlp_buf, w->activation_values);
-
-		//Step 11: Project back down into hidden_dim space
-		qmat_mul_mat(layer->down_proj, w->mlp_buf, w->H_buf);
-
-		//Step 12: Add residual
-		mat_add_mat(w->H, w->H_buf);
-
-		//Layer complete!  Do the next one now.
+		/* 6. Down-proj + fused residual add into H */
+		gemv_q4_ctx dctx = {layer->down_proj, w->mlp_q8_dup, w->H, 1};
+		pool_dispatch(pl, gemv_q4_worker, &dctx, layer->down_proj->n_quads, 16, nt);
 	}
 
-
-	//If we don't want to generate a new token, stop here, as we've updated
-	//our KV caches already so we've done everything we need to do
 	if (!generate_token) {
 		return 0;
 	}
 
-
-	//Step 12: Final normalization
-	column_vector_rmsnorm(w->H, model->final_norm, model->rms_epsilon);
-
-	//Step 13: Multiply by embedding matrix to get logits
-	mat_mul_mat(model->embedding_vectors, w->H, w->logits);
-
-
-	//Step 14: Touch the logits, taste the logits
-	//...oh yeah and select an output token too
-	int output_token = sample_logits(model, w, w->logits);
-
-
-	return output_token;
+	return compute_logits_and_sample(m, w);
 }
 
-
-//Some terminal maniuplation code inherited from an older project
-
-#include <termios.h>
-
-//Original settings to restore on exit
-struct termios termios_org;
-
-//Callback for atexit()
-void reset_term(void)
+/* Batched prefill for a chunk of B tokens (1 <= B <= PREFILL_CHUNK) */
+static void prefill_chunk(model* m, inf_workspace* w, const int* tokens, int B)
 {
-	tcsetattr(STDIN_FILENO, TCSAFLUSH, &termios_org);
+	if (B == 1) {
+		decode_token(m, w, tokens[0], 0);
+		return;
+	}
+
+	const int hidden_dim = m->hidden_dim;
+	const int head_dim = m->head_dim;
+	const int num_q = m->num_q;
+	const int num_kv = m->num_kv;
+	const int mlp_dim = m->mlp_dim;
+	const int num_layers = m->num_layers;
+	const int q_dim = head_dim * num_q;
+	const int gqa = num_q / num_kv;
+	const float attn_scale = 1.0f / sqrtf((float)head_dim);
+	thread_pool* pl = w->pool;
+	const int nt = pl->prefill_threads;
+	const int start_pos = w->num_tokens;
+
+	for (int t = 0; t < B; t++) {
+		w->token_buf[start_pos + t] = tokens[t];
+		q8_embedding_lookup(m->embedding_vectors, tokens[t],
+				    w->H_batch + (size_t)t * hidden_dim);
+	}
+	w->num_tokens = start_pos + B;
+
+	for (int l = 0; l < num_layers; l++) {
+		model_layer* layer = &m->layers[l];
+
+		/* 1. Parallel Pre-attn RMSNorm + Q8_0 pair quantization */
+		quantize_f32_batch_parallel(pl, w->H_batch, w->H_norm_batch, layer->input_norm,
+					    m->rms_epsilon, w->xp_batch, B, hidden_dim, nt);
+
+		/* 2. Fused QKV GEMM */
+		gemm_qkv_ctx qkv_ctx = {layer->q,   layer->k,	layer->v,   w->xp_batch,
+					w->Q_batch, w->K_batch, w->V_batch, B};
+		const int total_qkv_quads =
+			layer->q->n_quads + layer->k->n_quads + layer->v->n_quads;
+		pool_dispatch(pl, gemm_qkv_worker, &qkv_ctx, total_qkv_quads, 8, nt);
+
+		/* 3. Parallel QK-Norm + RoPE + KV Cache store */
+		prefill_qk_ctx qk_ctx = {w->Q_batch,	w->K_batch,    w->V_batch,    layer->q_norm,
+					 layer->k_norm, w->rope_cos,   w->rope_sin,   w->k_cache[l],
+					 w->v_cache[l], start_pos,     num_q,	      num_kv,
+					 head_dim,	w->max_tokens, m->rms_epsilon};
+		pool_dispatch(pl, prefill_qk_worker, &qk_ctx, B, 2, nt);
+
+		/* 4. Causal GQA-grouped attention across (B * num_kv) tasks */
+		prefill_attn_ctx actx = {w->Q_batch,
+					 w->k_cache[l],
+					 w->v_cache[l],
+					 w->attn_out_batch,
+					 w->attn_scores_scratch,
+					 B,
+					 start_pos,
+					 num_kv,
+					 gqa,
+					 head_dim,
+					 q_dim,
+					 w->max_tokens,
+					 attn_scale};
+		pool_dispatch(pl, prefill_attn_worker, &actx, B * num_kv, 1, nt);
+
+		/* 5. Parallel O-proj activation quant + GEMM + residual add into H_batch */
+		quantize_f32_batch_parallel(pl, w->attn_out_batch, NULL, NULL, 0.0f, w->xp_batch, B,
+					    q_dim, nt);
+		gemm_q4_ctx octx = {layer->o, w->xp_batch, w->H_batch, B, 1};
+		pool_dispatch(pl, gemm_q4_worker, &octx, layer->o->n_quads, 8, nt);
+
+		/* 6. Parallel Post-attn RMSNorm + quant + fused Up/Gate/SwiGLU GEMM */
+		quantize_f32_batch_parallel(pl, w->H_batch, w->H_norm_batch,
+					    layer->post_attention_norm, m->rms_epsilon, w->xp_batch,
+					    B, hidden_dim, nt);
+		gemm_swiglu_ctx sctx = {layer->up_proj, layer->gate_proj, w->xp_batch, w->mlp_batch,
+					B};
+		pool_dispatch(pl, gemm_swiglu_worker, &sctx, layer->up_proj->n_quads, 8, nt);
+
+		/* 7. Parallel MLP quant + Down-proj GEMM + residual add into H_batch */
+		quantize_f32_batch_parallel(pl, w->mlp_batch, NULL, NULL, 0.0f, w->xp_batch, B,
+					    mlp_dim, nt);
+		gemm_q4_ctx dctx = {layer->down_proj, w->xp_batch, w->H_batch, B, 1};
+		pool_dispatch(pl, gemm_q4_worker, &dctx, layer->down_proj->n_quads, 8, nt);
+	}
+
+	/* Keep final token's hidden state in w->H for immediate LM head sampling */
+	memcpy(w->H, w->H_batch + (size_t)(B - 1) * hidden_dim, sizeof(float) * hidden_dim);
 }
 
-//Manipulate terminal settings to enable raw mode and disable local echo
-//also setup funtion with atexit to restore previous settings
-//Restore the terminal and exit on Ctrl-C. In raw mode Ctrl-C arrives
-//as a plain byte (0x03) that the input loop ignores, so without this
-//there was no way to quit except killing the process.
+/* Prefill all prompt tokens in chunks and sample the 1st output token (no redundant last pass!) */
+static int prefill_and_sample(model* m, inf_workspace* w, const int* prompt_tokens, int n_tokens)
+{
+	if (n_tokens <= 0) {
+		return -1;
+	}
+	if (w->num_tokens + n_tokens > w->max_tokens) {
+		return -1;
+	}
+
+	thread_pool* pl = w->pool;
+	if (n_tokens > 1) {
+		pool_set_active_spin(pl, pl->prefill_threads);
+	} else {
+		pool_set_active_spin(pl, pl->decode_threads);
+	}
+
+	int done = 0;
+	while (done < n_tokens) {
+		int chunk = n_tokens - done;
+		if (chunk > PREFILL_CHUNK) {
+			chunk = PREFILL_CHUNK;
+		}
+		prefill_chunk(m, w, prompt_tokens + done, chunk);
+		done += chunk;
+		if (done < n_tokens) {
+			printf("\e[2K\e[90mProcessing prompt tokens %d/%d\r\e[0m", done, n_tokens);
+		}
+	}
+
+	/* Switch to optimal decode thread count for LM head & subsequent decode tokens */
+	pool_set_active_spin(pl, pl->decode_threads);
+	return compute_logits_and_sample(m, w);
+}
+
+/*
+================================================================================
+                               Terminal & CLI UI
+================================================================================
+*/
+
+static struct termios termios_org;
+static int termios_saved = 0;
+
+static void reset_term(void)
+{
+	if (termios_saved) {
+		tcsetattr(STDIN_FILENO, TCSAFLUSH, &termios_org);
+	}
+}
+
 static void sigint_handler(int sig)
 {
 	(void)sig;
@@ -2823,357 +3784,65 @@ static void sigint_handler(int sig)
 	_exit(130);
 }
 
-
-void term_rawmode(void)
+static void term_rawmode(void)
 {
-
-	tcgetattr(STDIN_FILENO, &termios_org);
-	struct termios termios_new = termios_org;
-	termios_new.c_lflag &= ~(ECHO | ICANON | ISIG);
-	tcsetattr(STDIN_FILENO, TCSAFLUSH, &termios_new);
-
-	//Setup function to restore previous terminal settings upon exit
-	atexit(reset_term);
+	if (tcgetattr(STDIN_FILENO, &termios_org) == 0) {
+		termios_saved = 1;
+		struct termios termios_new = termios_org;
+		termios_new.c_lflag &= ~(ECHO | ICANON | ISIG);
+		tcsetattr(STDIN_FILENO, TCSAFLUSH, &termios_new);
+		atexit(reset_term);
+	}
 	signal(SIGINT, sigint_handler);
 }
 
-
-/*
-int main(int argc, char **argv) {
-
-    if (argc < 3) {
-        printf("Please specify model dir and prompt\n");
-        return 0;
-    }
-
-    term_rawmode();
-    setbuf(stdout, NULL);    //Prevent stupid output buffering
-
-    //Define some strings
-    char *tokenizer_filename = astrocat(argv[1], TOKENIZER_FILENAME);
-    //char test_string[] = "Hello, there!\nThis is a test string for testing the tokenizer.\n\n";
-    // const unsigned char *test_string =
-    //     "Hello, world!\n"
-    //     "This\tis\ta\ttokenizer\tstress\ttest.\n"
-    //     "Numbers: 1234567890, 3.14159, -42, 0xDEADBEEF.\n"
-    //     "MixedCaseWordsAndUPPERCASEandlowercase\n"
-    //     "Random gibberish: asdfghjklqwertyuiopzxcvbnm\n"
-    //     "Weird symbols: !@#$%^&*()_+-=[]{}|;:',.<>/?`~\n"
-    //     "Quotes: \"double\" and 'single'.\n"
-    //     "Backslashes: C:\\Program Files\\MyApp\\bin\n"
-    //     "Unicode fun: café, naïve, résumé, jalapeño\n"
-    //     "Emoji: 😀😂🔥💯🚀🌍🐍\n"
-    //     "Chinese: 汉字漢字测试\n"
-    //     "Japanese: こんにちは世界\n"
-    //     "Korean: 안녕하세요 세계\n"
-    //     "Arabic: مرحبا بالعالم\n"
-    //     "Hebrew: שלום עולם\n"
-    //     "Combining diacritics: áëĩōů\n"
-    //     "Long run of same char: aaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
-    //     "Edge cases: '' \"\" \\\n"
-    //     "Control chars: \n \t \r \b \f \v (escaped, safe to paste)\n"
-    //     "End of stress test!\n";
-    //char *test_string = argv[1];
-    unsigned char *prompt_string = argv[2];
-
-
-    //Open the tokenizer file
-    FILE *file = fopen(tokenizer_filename, "r");
-    if (file == NULL) {
-        printf("Failed to open\n");
-        return 1;
-    }
-
-    //Get filesize
-    fseek(file, 0, SEEK_END);
-    long size = ftell(file);
-    fseek(file, 0, SEEK_SET);
-
-    //Allocate memory and read in file
-    char *json_buffer = (char *) malloc(sizeof(char) * size);
-    if (fread(json_buffer, size, 1, file) != 1) {
-        printf("Failed to read file\n");
-    }
-
-    //Close it because we're done
-    fclose(file);
-
-    //Parse JSON
-    cJSON *json = cJSON_ParseWithLength(json_buffer, size);
-
-    //Get the vocab, and its size
-    cJSON *model_json = cJSON_GetObjectItemCaseSensitive(json, "model");
-    cJSON *vocab = cJSON_GetObjectItemCaseSensitive(model_json, "vocab");
-    int vocab_size = cJSON_GetArraySize(vocab);
-
-    //Allocate an array of string pointers and init all to NULL
-    char **vocab_strings = (char **) malloc(sizeof(char *) * vocab_size);
-    for (int i = 0; i < vocab_size; i++) {
-        vocab_strings[i] = NULL;
-    }
-
-    //Run through the vocab elements, and get all of the strings
-    cJSON *vocab_element = NULL;
-    cJSON_ArrayForEach(vocab_element, vocab) {
-        vocab_strings[vocab_element->valueint] = vocab_element->string;
-    }
-
-    //Create the byte -> token table from the vocab
-    int *byte_to_token = create_byte_to_token_table(vocab_strings, vocab_size);
-    if (byte_to_token == NULL) {
-        printf("byte -> token table creation failed!\n");
-        return 1;
-    }
-
-
-    //Get the merges list, and parse it into our own format, and print it out
-    struct merge_rules *merges = create_merge_rules_struct(cJSON_GetObjectItemCaseSensitive(model_json, "merges"), vocab_strings, vocab_size);
-    if (merges == NULL) {
-        printf("merge load failed!\n");
-        return 1;
-    }
-    // for (int i = 0; i < vocab_size; i++) {
-    //     for (int j = 0; j < merges->sizes[i]; j++) {
-    //         printf("%d %d %d\n", i, merges->rules[i][j*2], merges->rules[i][(j*2)+1]);
-    //     }
-    // }
-
-
-
-    //Tokenize our input string
-    int num_tokens = 0;
-    while (prompt_string[num_tokens] != '\0') {
-        num_tokens++;
-    }
-    int *token_buf = (int *) malloc(sizeof(int) * num_tokens);
-    for (int i = 0; i < num_tokens; i++) {
-        token_buf[i] = byte_to_token[prompt_string[i]];
-    }
-
-
-    //Merge it!
-    num_tokens = merge_tokens(token_buf, num_tokens, merges);
-
-    for (int i = 0; i < num_tokens; i++) {
-        printf("%d: '%s'\n", token_buf[i], vocab_strings[token_buf[i]]);
-    }
-
-    printf("\n\n\n\n\n");
-
-
-
-    /*
-    The prompt tokens are:
-    151644: <|im_start|>
-    872: "user"
-    198: "Ċ"
-        9707: "Hello"
-        11: ","
-        879: "Ġwho"
-        525: "Ġare"
-        498: "Ġyou"
-        30: "?"
-    151645: <|im_end|>
-    198: "Ċ"
-    151644: <|im_start|>
-    77091: "assistant"
-    198: "Ċ"
-    151667: <think>
-    271: "ĊĊ"
-    151668: </think>
-    271: "ĊĊ"
-    
-
-    int prompt_len = 18;
-    int prompt_tokens[18] = {151644, 872, 198, 9707, 11, 879, 525, 498, 30, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271};
-
-    model *m = load_model_from_dir(argv[1]);
-    if (m == NULL) {
-        printf("Failed to load model!\n")
-        return 0;
-    }
-    inf_workspace *w = create_inference_workspace(loaded_model, 1000);
-    if (w == NULL) {
-        printf("Failed to allocate memory for context!\n");
-    }
-
-    //Set the default sampling parameters
-    loaded_model->temperature = 1.1;
-    loaded_model->top_p = 0.95;
-    loaded_model->min_p = 0.00;
-    loaded_model->top_k = 50;
-    loaded_model->rep_penalty = 1.1;
-    loaded_model->penalty_window = 128;
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    for (int i = 0; i < prompt_len - 1; i++) {
-        process_inference_for_token(loaded_model, w, prompt_tokens[i], 0);
-    }
-
-    int token = prompt_tokens[prompt_len-1];
-    while (token != -1 && token != loaded_model->stop_token) {
-        token = process_inference_for_token(loaded_model, w, token, 1);
-        if (token >= 0 && vocab_strings[token] != NULL) {
-            printf("%d: '%s'\n", token, vocab_strings[token]);
-        } else {
-            printf("%d: <unprintable>\n", token);
-        }
-    }
-
-
-
-
-
-
-
-
-
-}
-*/
-
-
-//Test code for quantized matrices
-
-/*
-#include <time.h>
-int main() {
-
-    srand(time(NULL));
-
-    float init_data[25];
-
-    for (int i = 0; i <= 24; i++) {
-        init_data[i] = (float)rand() / ((float)RAND_MAX + 1.0f);
-    }
-
-    matrix *fmat = create_matrix(5, 5);
-
-    for (int i = 0; i <= 24; i++) {
-        *mat_elem(fmat, i) = init_data[i];
-    }
-
-    print_matrix(fmat);
-    printf("\n");
-
-    matrix *identity = create_matrix(5, 5);
-    for (int i = 0; i <= 4; i++) {
-        *mat_rowcol(identity, i, i) = 1;
-    }
-
-    print_matrix(identity);
-    printf("\n");
-
-    q_matrix *quant = create_qmatrix(fmat, 5);
-
-    matrix *output = NULL;
-    qmat_mul_mat(quant, identity, output);
-
-    print_matrix(output);
-    printf("\n");
-
-    mat_mul_scalar(output, -1);
-    mat_add_mat(output, fmat);
-
-    print_matrix(output);
-
-    for (int i = 0; i <= 4; i++) {
-        printf("start/step: %f\t%f\n", quant->start[i], quant->step[i]);
-    }
-
-    float max_error = 0;
-    for (int i = 0; i <= 24; i++) {
-        float element = *mat_elem(output, i);
-        if (element < 0) {
-            element *= -1;
-        }
-        if (element > max_error) {
-            max_error = element;
-        }
-    }
-
-    printf("max error: %f\n", max_error);
-
-
-}
-*/
-
-
-//Note:  This is some old code I wrote quite a while ago for a different project
-//       I just ^C^V'd it here because I wanted to use it instead of using a library
-
-//FIXME: This has an out-of-bounds memory access bug somewhere that needs to be fixed!
-//       I wrote this a very long time ago, and didn't know it had this bug until I tried compiling
-//       with sanitization.  Soo... yeah, probably should replace with readline or similar.
-
-//Handle CLI input
-//Takes in line buffer, size of said buffer, and a prompt string
-//Returns command string in said buffer, without trailing newline
-//Note: requires terminal to already be in raw mode with local echo disabled
-//in order to work and display everything properly
-//Pass NULL for **history to disable command history, histsize will be ignored
-void handleCLI(char linebuf[], int lbsize, char* prompt, char** history, int histsize)
+static int handleCLI(char linebuf[], int lbsize, char* prompt, char** history, int histsize)
 {
-
 	int ptr = 0, chars_entered = 0, histptr = 0;
 
 	fputs(prompt, stdout);
 	linebuf[0] = '\0';
 	while (1) {
-
-		char c;
-		while ((c = getchar()) == EOF) {
+		int ci = getchar();
+		if (ci == EOF) {
+			if (feof(stdin)) {
+				return 0;
+			}
+			clearerr(stdin);
+			continue;
 		}
+		char c = (char)ci;
 
-		//Ctrl-C: exit cleanly (ISIG is off in raw mode, so it arrives as 0x03)
+		/* Ctrl-C: exit cleanly */
 		if (c == 0x03) {
 			reset_term();
 			_exit(130);
 		}
 
-		//If the user hit enter
-		if (c == '\n') {
+		/* Enter */
+		if (c == '\n' || c == '\r') {
 			putchar('\n');
-
-			if (history != NULL) {
-				if (strlen(linebuf) > 0) {
-					for (int i = histsize - 2; i >= 1; i--) {
-						memcpy(history[i + 1], history[i], lbsize);
-					}
-					memcpy(history[1], linebuf, lbsize);
+			if (history != NULL && strlen(linebuf) > 0) {
+				for (int i = histsize - 2; i >= 1; i--) {
+					memcpy(history[i + 1], history[i], lbsize);
 				}
+				memcpy(history[1], linebuf, lbsize);
 			}
-
-			break;
+			return 1;
 		}
 
-		//If an escape sequence is encountered (arrow keys)
+		/* Escape sequence (arrow keys) */
 		else if (c == '\e') {
-			while ((c = getchar()) == EOF) {
+			int c2 = getchar();
+			if (c2 == EOF) {
+				continue;
 			}
-			if (c == '[') {
-
-				while ((c = getchar()) == EOF) {
+			if (c2 == '[') {
+				int c3 = getchar();
+				if (c3 == EOF) {
+					continue;
 				}
-
-				switch (c) {
+				switch (c3) {
 					case 'C':
 						if (linebuf[ptr] != '\0') {
 							ptr++;
@@ -3186,87 +3855,78 @@ void handleCLI(char linebuf[], int lbsize, char* prompt, char** history, int his
 							printf("\e[D");
 						}
 						break;
-
 					case 'A':
-						if (history == NULL)
+						if (history == NULL) {
 							break;
+						}
 						if (histptr < histsize - 1
 						    && strlen(history[histptr + 1]) > 0) {
-
-							if (histptr == 0)
+							if (histptr == 0) {
 								memcpy(history[0], linebuf, lbsize);
-
+							}
 							histptr++;
 							memcpy(linebuf, history[histptr], lbsize);
-
 							printf("\e[2K\e[1G%s%s", prompt, linebuf);
-							chars_entered = ptr = strlen(linebuf);
+							chars_entered = ptr = (int)strlen(linebuf);
 						}
 						break;
-
 					case 'B':
-						if (history == NULL)
+						if (history == NULL) {
 							break;
+						}
 						if (histptr > 0) {
-
 							histptr--;
 							memcpy(linebuf, history[histptr], lbsize);
-
 							printf("\e[2K\e[1G%s%s", prompt, linebuf);
-							chars_entered = ptr = strlen(linebuf);
+							chars_entered = ptr = (int)strlen(linebuf);
 						}
 						break;
 				}
-			}
-
-			else {
-				ungetc(c, stdin);
+			} else {
+				ungetc(c2, stdin);
 			}
 		}
 
-		//If the user typed a printing character (and there is space in the command buffer)
-		else if (isprint(c) && chars_entered < (lbsize - 1)) {
-
-			for (int i = lbsize - 1; i >= ptr; i--) {
+		/* Printing character or UTF-8 multibyte character */
+		else if ((isprint((unsigned char)c) || ((unsigned char)c >= 0x80))
+			 && chars_entered < (lbsize - 1)) {
+			for (int i = chars_entered + 1; i > ptr; i--) {
 				linebuf[i] = linebuf[i - 1];
 			}
-
 			linebuf[ptr] = c;
 			ptr++;
 			chars_entered++;
 
-			fputs("\e[K", stdout);
-
-			int i = ptr - 1, numchars = 0;
-			while (linebuf[i] != '\0') {
-				fputc(linebuf[i++], stdout);
-				numchars++;
-			}
-
-			numchars--;
-			if (numchars > 0) {
-				printf("\e[%dD", numchars);
+			if (linebuf[ptr] == '\0') {
+				fputc(c, stdout);
+			} else {
+				fputs("\e[K", stdout);
+				int i = ptr - 1, numchars = 0;
+				while (linebuf[i] != '\0') {
+					fputc(linebuf[i++], stdout);
+					numchars++;
+				}
+				numchars--;
+				if (numchars > 0) {
+					printf("\e[%dD", numchars);
+				}
 			}
 		}
 
-		//If the user typed backspace (and the cursor isn't at the beginning of the line)
-		else if (c == 127 && ptr > 0) {
-
-			for (int i = ptr; i <= lbsize; i++) {
+		/* Backspace */
+		else if ((c == 127 || c == 8) && ptr > 0) {
+			for (int i = ptr; i <= chars_entered; i++) {
 				linebuf[i - 1] = linebuf[i];
 			}
-
 			ptr--;
 			chars_entered--;
 
 			fputs("\e[D\e[K", stdout);
-
 			int i = ptr, numchars = 0;
 			while (linebuf[i] != '\0') {
 				fputc(linebuf[i++], stdout);
 				numchars++;
 			}
-
 			if (numchars > 0) {
 				printf("\e[%dD", numchars);
 			}
@@ -3274,20 +3934,14 @@ void handleCLI(char linebuf[], int lbsize, char* prompt, char** history, int his
 	}
 }
 
-
-//Print out the helptext
-//Takes argv[0] as an argument to properly show the usage line
-void print_help(char* progname)
+static void print_help(char* progname)
 {
-
 	printf("Usage: %s [options] <model dir>\n", progname);
-
 	printf("\nOptions must come before the model dir\n");
-
 	printf("\nGeneral options:\n");
 	printf("    -h  --help   - Show this text\n");
 	printf("    -c <int>     - Set context length in tokens\n");
-
+	printf("    -t <int>     - Set worker thread count (default: auto)\n");
 	printf("\nSampler parameter overrides:\n");
 	printf("    -T <float>   - Set temperature\n");
 	printf("    -P <float>   - Set top-p\n");
@@ -3296,7 +3950,6 @@ void print_help(char* progname)
 	printf("    -r <float>   - Set repetition penalty multiplier\n");
 	printf("    -w <int>     - Set repetition penalty window length\n");
 	printf("    -s <int>     - Set RNG seed manually for reproducible outputs\n");
-
 	printf("\nThe following commands are available from the chat prompt:\n");
 	printf("/clear  - Clear the context and start over\n");
 	printf("/free   - Show the remaining free space in the context\n");
@@ -3304,11 +3957,8 @@ void print_help(char* progname)
 	printf("/params - Print the current sampler parameters\n");
 }
 
-
-//Print out the sampler parameters in the given model
-void print_sampler_parameters(model* m)
+static void print_sampler_parameters(model* m)
 {
-
 	printf("Sampler parameters:\n");
 	printf("temp:   %f\n", m->temperature);
 	printf("top-k:  %d\n", m->top_k);
@@ -3318,115 +3968,66 @@ void print_sampler_parameters(model* m)
 	printf("rep-window:   %d\n", m->penalty_window);
 }
 
-
-//A couple of quick-n-dirty validation functions so we can check numeric inputs
-//I decided to do these as FSMs because it was easier on my brain
-
-//Check if the given string is a valid floating-point number
-//Return 1/true if so, return 0/false if it's not valid
-uint8_t is_valid_float(char* str)
+static uint8_t is_valid_float(char* str)
 {
-
-	int len = strlen(str);
-
+	int len = (int)strlen(str);
 	if (len == 0) {
 		return 0;
 	}
-
 	int ptr = 0;
 	uint8_t have_decimal_point = 0;
 	uint8_t have_minus_sign = 0;
-
 	while (ptr < len) {
 		char c = str[ptr];
-
-		//If at the start, we're allowed to have a digit or a minus sign
-		//but we may only have a minus sign if the number is longer than 1 character
 		if (ptr == 0) {
-			if ((c != '-' && !isdigit(c)) || (c == '-' && len == 1)) {
+			if ((c != '-' && !isdigit((unsigned char)c)) || (c == '-' && len == 1)) {
 				return 0;
 			}
 			if (c == '-') {
 				have_minus_sign = 1;
 			}
-		}
-
-
-		else {
-
-			//The float is malformed if we have more than one decimal point,
-			//or the decimal point is at the end of the number,
-			//or if the decimal point is immediately after a minus sign
+		} else {
 			if (c == '.') {
 				if (have_decimal_point || ptr == (len - 1)
 				    || (have_minus_sign && ptr == 1)) {
 					return 0;
 				}
 				have_decimal_point = 1;
-			}
-
-			//All non-minus-sign, and non-decimal-point character must be digits
-			else if (!isdigit(c)) {
+			} else if (!isdigit((unsigned char)c)) {
 				return 0;
 			}
 		}
-
 		ptr++;
 	}
-
 	return 1;
 }
 
-
-//Check if the given string is a valid integer
-//Return 1/true if so, return 0/false if it's not valid
-uint8_t is_valid_int(char* str)
+static uint8_t is_valid_int(char* str)
 {
-
-	int len = strlen(str);
-
+	int len = (int)strlen(str);
 	if (len == 0) {
 		return 0;
 	}
-
-
-	int ptr = 0;
-
-	while (ptr < len) {
+	for (int ptr = 0; ptr < len; ptr++) {
 		char c = str[ptr];
-
 		if (ptr == 0) {
-			if ((c != '-' && !isdigit(c)) || (c == '-' && len == 1)) {
+			if ((c != '-' && !isdigit((unsigned char)c)) || (c == '-' && len == 1)) {
 				return 0;
 			}
+		} else if (!isdigit((unsigned char)c)) {
+			return 0;
 		}
-
-		else {
-			if (!isdigit(c)) {
-				return 0;
-			}
-		}
-
-		ptr++;
 	}
-
 	return 1;
 }
 
-
-//Ok, enough testing mains, time to write a proper one!
 int main(int argc, char** argv)
 {
-
-
-	//If we got nothin', print helptext
 	if (argc < 2) {
 		print_help(argv[0]);
 		return 0;
 	}
 
-	//Check for --help explicitly because I don't want to include getopt_long()
-	//as a dependency and this is the one long option that I care about
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--help") == 0) {
 			print_help(argv[0]);
@@ -3434,46 +4035,31 @@ int main(int argc, char** argv)
 		}
 	}
 
+	float temperature = 0.7f;
+	float top_p = 0.8f;
+	float min_p = 0.0f;
+	int top_k = 20;
+	float rep_penalty = 1.1f;
+	int penalty_window = 128;
+	int context_length = 2000;
+	int user_threads = 0;
+	long int seed = -1;
 
-	//First, define all of the available knobs that we expose to the CLI and set their defaults
-
-	//Sampler parameters
-	float temperature = 0.7;   // -T
-	float top_p = 0.8;	   // -P
-	float min_p = 0;	   // -p
-	int top_k = 20;		   // -k
-	float rep_penalty = 1.1;   // -r
-	int penalty_window = 128;  // -w
-	int context_length = 2000; // -c
-
-	long int seed = -1; //Guard value; unless this gets overwritten with a positive value from
-	//the CLI, PRNG is seeded from time(NULL) when we allocate the inf_workspace
-
-
-	//Now parse arguments
 	extern char* optarg;
 	extern int optind;
 	extern int optopt;
 	extern int opterr;
-	opterr = 0; //SHUT
+	opterr = 0;
 	int option;
-	while ((option = getopt(argc, argv, "hT:P:p:k:r:w:s:c:")) != -1) {
-
-
-		//getopt() returns '?' for unknown options
+	while ((option = getopt(argc, argv, "hT:P:p:k:r:w:s:c:t:")) != -1) {
 		if (option == '?') {
 			printf("Unknown option '-%c', please try --help\n", optopt);
 			return 0;
 		}
-
-		//Print helptext
 		if (option == 'h') {
 			print_help(argv[0]);
 			return 0;
 		}
-
-
-		//If it's a float parameter, validate the float
 		if (strchr("TPpr", option) != NULL) {
 			if (!is_valid_float(optarg)) {
 				printf("-%c: '%s' is not a valid floating-point number!\n", option,
@@ -3481,107 +4067,83 @@ int main(int argc, char** argv)
 				return 0;
 			}
 		}
-
-		//If it's an integer parameter, validate the int
-		if (strchr("kwsc", option) != NULL) {
+		if (strchr("kwsct", option) != NULL) {
 			if (!is_valid_int(optarg)) {
 				printf("-%c: '%s' is not a valid integer!\n", option, optarg);
 				return 0;
 			}
 		}
 
-
-		//TODO: Consider reducing all of this boilerplate with a bunch of complicated arrays
-		//of pointers to all of the various parameters and the bounds as well so /we can
-		//just iterate over everything generically instead of having this switch mess
-		//This should work for now though
-
-		//Handle assignment and bounds checking
 		switch (option) {
-
-//Little macro to print an "out-of-range" message and die
-//Oh, the things I do to reduce boilerplate
 #define range_err                                                                                  \
 	printf("-%c: value out of range!\n", option);                                              \
 	return 0
-
 			case 'T':
-				temperature = atof(optarg);
-				if (temperature < 0) {
+				temperature = (float)atof(optarg);
+				if (temperature < 0.0f) {
 					range_err;
 				}
 				break;
-
 			case 'P':
-				top_p = atof(optarg);
-				if (top_p < 0 || top_p > 1) {
+				top_p = (float)atof(optarg);
+				if (top_p < 0.0f || top_p > 1.0f) {
 					range_err;
 				}
 				break;
-
 			case 'p':
-				min_p = atof(optarg);
-				if (min_p < 0 || min_p > 1) {
+				min_p = (float)atof(optarg);
+				if (min_p < 0.0f || min_p > 1.0f) {
 					range_err;
 				}
 				break;
-
 			case 'r':
-				rep_penalty = atof(optarg);
-				if (rep_penalty <= 0) {
+				rep_penalty = (float)atof(optarg);
+				if (rep_penalty <= 0.0f) {
 					range_err;
 				}
 				break;
-
 			case 'k':
 				top_k = atoi(optarg);
-				if (top_k <= 1) {
+				if (top_k < 1) {
 					range_err;
 				}
 				break;
-
 			case 'w':
 				penalty_window = atoi(optarg);
 				if (penalty_window < 1) {
 					range_err;
 				}
 				break;
-
 			case 's':
 				seed = atol(optarg);
 				if (seed < 1) {
 					range_err;
 				}
 				break;
-
 			case 'c':
 				context_length = atoi(optarg);
 				if (context_length < 5) {
 					range_err;
 				}
 				break;
-
-//Begone, foul abomination!
+			case 't':
+				user_threads = atoi(optarg);
+				if (user_threads < 1) {
+					range_err;
+				}
+				break;
 #undef range_err
 		}
 	}
 
-
-	//Make sure the user actually provided a model dir
-	//not doing so immediately segfaults lol
 	if (argv[optind] == NULL) {
 		printf("No model dir!\nTry --help\n");
 		return 0;
 	}
 
-
-	//Remove some stupid default terminal behavior (disable local echo, cooked mode, and output buffering)
 	term_rawmode();
 	setbuf(stdout, NULL);
 
-
-	//Get the path to the model to load
-	//It *must* have a trailing slash (because load_model_from_dir() assumes it does), so we add it if needed
 	char* model_dir = argv[optind];
 	if (model_dir[strlen(model_dir) - 1] != '/') {
 		model_dir = astrocat(model_dir, "/");
@@ -3591,25 +4153,31 @@ int main(int argc, char** argv)
 		}
 	}
 
+	thread_pool* pl = pool_create(user_threads);
+	if (pl == NULL) {
+		printf("Failed to initialize thread pool!\n");
+		return 1;
+	}
 
-	//Load config and main model from disk and create inference workspace
-	//These are the only one-letter variables you need to remember, don't worry :)
+	double t_load0 = now_sec();
 	printf("Loading model weights...");
-	model* m = load_model_from_dir(model_dir);
+	model* m = load_model_from_dir(model_dir, pl);
 	if (m == NULL) {
 		printf("\nFailed to load model!\n");
 		if (my_errno == ENOENT) {
 			printf("There does not appear to be any model in the given dir\n");
 		}
+		pool_destroy(pl);
 		return 0;
 	}
 
-	inf_workspace* w = create_inference_workspace(m, context_length);
+	inf_workspace* w = create_inference_workspace(m, context_length, pl);
 	if (w == NULL) {
 		printf("Failed to allocate memory for context!\n");
+		pool_destroy(pl);
+		return 1;
 	}
 
-	//Set the sampling parameters
 	m->temperature = temperature;
 	m->top_p = top_p;
 	m->min_p = min_p;
@@ -3617,177 +4185,96 @@ int main(int argc, char** argv)
 	m->rep_penalty = rep_penalty;
 	m->penalty_window = penalty_window;
 
-
-	//If requested, set the PRNG seed
 	if (seed != -1) {
-		w->xorshift_state = seed;
+		w->xorshift_state = (uint64_t)seed;
 	}
 
-	//Do a quick printout of the params before starting the chat loop
-	print_sampler_parameters(m);
-
-
-	//TODO:
-	//This whole block of tokenizer loader code REALLY needs to be refactored into
-	//its own function, but I'm too lazy to do it right now
-	//Do note that it relies on the vocab size **as loaded from config.json**
-	//so it must come after the main model load (load_model_from_dir())
-
-
-	//Get filepath for the tokenizer file
 	char* tokenizer_filename = astrocat(model_dir, TOKENIZER_FILENAME);
 	if (tokenizer_filename == NULL) {
 		printf("Malloc failed!\n");
+		pool_destroy(pl);
 		return 0;
 	}
 
-	//Read in the tokenizer
 	cJSON* tokenizer_json = parse_json_file(tokenizer_filename);
 	if (tokenizer_json == NULL) {
 		printf("Unable to load tokenizer.json!\n");
+		pool_destroy(pl);
 		return 0;
 	}
 
-	//Get the vocab JSON
 	cJSON* tokenizer_model_json = cJSON_GetObjectItemCaseSensitive(tokenizer_json, "model");
 	cJSON* vocab_json = cJSON_GetObjectItemCaseSensitive(tokenizer_model_json, "vocab");
 
-	//Allocate an array of string pointers and init all to NULL
-	char** vocab_strings = (char**)malloc(sizeof(char*) * m->vocab_size);
-	for (int i = 0; i < m->vocab_size; i++) {
-		vocab_strings[i] = NULL;
-	}
-
-	//Run through the vocab elements, and get all of the strings
-	//TODO: Duplicate the strings instead of just inheriting them from the cJSON
+	char** vocab_strings = (char**)calloc((size_t)m->vocab_size, sizeof(char*));
 	cJSON* vocab_element = NULL;
 	cJSON_ArrayForEach(vocab_element, vocab_json)
 	{
-		vocab_strings[vocab_element->valueint] = vocab_element->string;
+		if (vocab_element->valueint >= 0 && vocab_element->valueint < m->vocab_size) {
+			vocab_strings[vocab_element->valueint] = vocab_element->string;
+		}
 	}
 
-	//Create the byte -> token table from the vocab
 	int* byte_to_token = create_byte_to_token_table(vocab_strings, m->vocab_size);
 	if (byte_to_token == NULL) {
 		printf("Byte -> token table creation failed!\n");
+		pool_destroy(pl);
 		return 1;
 	}
 
-
-	//Get the merges list, and parse it into our own format
 	struct merge_rules* merges = create_merge_rules_struct(
 		cJSON_GetObjectItemCaseSensitive(tokenizer_model_json, "merges"), vocab_strings,
 		m->vocab_size);
 	if (merges == NULL) {
 		printf("Merge load failed!\n");
+		pool_destroy(pl);
 		return 1;
 	}
 
+	double t_load1 = now_sec();
+	printf("done! (%.2f s, threads: %d decode / %d prefill)\n", t_load1 - t_load0,
+	       pl->decode_threads, pl->prefill_threads);
 
-	//Get a buffer for typed input
-	char* linebuf = malloc(sizeof(char) * INPUT_BUFFER_SIZE);
+	print_sampler_parameters(m);
+
+	char* linebuf = (char*)malloc(sizeof(char) * INPUT_BUFFER_SIZE);
 	if (linebuf == NULL) {
 		printf("Failed to allocate input buffer!\n");
+		pool_destroy(pl);
+		return 1;
 	}
 
-
-	//Prompt templating!
-	//Basically, we break the prompt up into different arrays of tokens, and we have an array of these
-	//arrays.  This makes it so that we can insert/remove different snippets of tokens for the prompt control
-	//stuff without having to format it all into a single buffer.  This is nice because all of the <|im_start|>user
-	//and whatnot can just be templated and we can insert a chunk for the inputted prompt.  And then we just
-	//iterate over the chunks as well as the tokens in them when feeding the prompt to the model, which is trivial overhead.
-
-	//Note: It's okay to leave a chunk as NULL.  It will be safely ignored and skipped over :)
-	//Convention note: Strings of tokens are terminated with -1.  All chunks are strings of tokens (or *should be*, at least).
-
-
-	//The size of the array; increase if you need more, everything works off of it
 	int num_prompt_chunks = 4;
+	int* prompt_chunks[4] = {NULL, NULL, NULL, NULL};
 
-	//Allocate and init
-	int* prompt_chunks[num_prompt_chunks];
-	for (int i = 0; i < num_prompt_chunks; i++) {
-		prompt_chunks[i] = NULL;
-	}
-
-
-	//Define some cookie-cutter prompt chunks we'll need for formatting turns and whatnot properly
-	//Later these will be generated properly from the tokenizer definition with the special tokens, but for now?
-	//Just hard-code the thing and move on
-
-
-	//Note that this chunk has a *leading* newline token.  This is a jank workaround to insert a newline after the model ends its
-	//turn, and it works, but it also inserts a newline before the very first user turn.  Shouldn't be a problem though.
-	/*
-    198: "Ċ"
-    151644: <|im_start|>
-    872: "user"
-    198: "Ċ"
-    */
 	int user_turn_start[] = {198, 151644, 872, 198, -1};
-
-	/*
-    151645: <|im_end|>
-    198: "Ċ"
-    151644: <|im_start|>
-    77091: "assistant"
-    198: "Ċ"
-    */
 	int user_turn_end_and_assistant_turn_start[] = {151645, 198, 151644, 77091, 198, -1};
-
-	/*
-    151667: <think>
-    271: "ĊĊ"
-    151668: </think>
-    271: "ĊĊ"
-    */
 	int explicitly_disable_thinking[] = {151667, 271, 151668, 271, -1};
 
-
-	//Assemble the prompt
-
-	//This is which array to replace with the user input for the turn
-	//Just making it a variable here instead of hard-coding it
 	int user_input_index = 1;
-
 	prompt_chunks[0] = user_turn_start;
-	prompt_chunks[1] = NULL; //User input goes here
+	prompt_chunks[1] = NULL;
 	prompt_chunks[2] = user_turn_end_and_assistant_turn_start;
-	prompt_chunks[3] =
-		explicitly_disable_thinking; //Replace with NULL for the Qwen3-Instruct-2507 models; they don't understand <think> and </think>
+	prompt_chunks[3] = explicitly_disable_thinking;
 
-
-	//Enter chat loop!
 	printf("\nUse Ctrl-K to stop generation, and Ctrl-C to exit\n\n");
 	while (1) {
+		if (!handleCLI(linebuf, INPUT_BUFFER_SIZE, ">>> ", NULL, 0)) {
+			break;
+		}
 
-		//Get user input
-		handleCLI(linebuf, INPUT_BUFFER_SIZE, ">>> ", NULL, 0);
-
-		//Skip null inputs
 		if (strlen(linebuf) == 0) {
 			continue;
 		}
 
-
-		//Was the input a command?  Check if it was
-
-		//Clear the context
 		if (strcmp(linebuf, "/clear") == 0) {
 			w->num_tokens = 0;
 			printf("Context cleared\n");
 			continue;
-		}
-
-		//Show how full the context is (how much "free space" is left)
-		else if (strcmp(linebuf, "/free") == 0) {
+		} else if (strcmp(linebuf, "/free") == 0) {
 			printf("Context is %d/%d tokens full\n", w->num_tokens, w->max_tokens);
 			continue;
-		}
-
-		//Dump all tokens in context
-		else if (strcmp(linebuf, "/dumpcx") == 0) {
+		} else if (strcmp(linebuf, "/dumpcx") == 0) {
 			if (w->num_tokens > 0) {
 				for (int i = 0; i < w->num_tokens; i++) {
 					int token = w->token_buf[i];
@@ -3801,164 +4288,156 @@ int main(int argc, char** argv)
 				printf("Context empty\n");
 			}
 			continue;
-		}
-
-		//Print the sampler parameters
-		if (strcmp(linebuf, "/params") == 0) {
+		} else if (strcmp(linebuf, "/params") == 0) {
 			print_sampler_parameters(m);
 			continue;
 		}
 
+		/* Start timing for TTFT right before tokenization & prefill */
+		double t_infer_start = now_sec();
 
-		//Okay, so, it's not a command.  Process the text and feed it to the model then.
-
-
-		//Tokenize the input string
-		int* tokens = tokenize_string(linebuf, merges, byte_to_token);
+		int* tokens = tokenize_string((const unsigned char*)linebuf, merges, byte_to_token);
 		if (tokens == NULL) {
 			printf("Failed to tokenize input string!\n");
 			continue;
 		}
-
-		//Insert the user input into the prompt
 		prompt_chunks[user_input_index] = tokens;
 
-
-		//Go through and count the tokens in the prompt for the UI reporting while processing the prompt
 		int num_tokens_in_prompt = 0;
-		for (int chunk_num = 0; chunk_num < num_prompt_chunks; chunk_num++) {
-
-			//Skip empty chunks
-			if (prompt_chunks[chunk_num] == NULL) {
+		for (int c_idx = 0; c_idx < num_prompt_chunks; c_idx++) {
+			int* chunk = prompt_chunks[c_idx];
+			if (chunk == NULL) {
 				continue;
 			}
-
-			int* chunk = prompt_chunks[chunk_num];
-
-			int i = 0;
-			while (chunk[i] != -1) {
-				i++;
+			for (int i = 0; chunk[i] != -1; i++) {
 				num_tokens_in_prompt++;
 			}
 		}
 
-
-		//Feed the prompt to the model and report progress along the way
-		int ui_current_token =
-			0; //Counter to tell the user how far along the prompt processing we are
-		uint8_t fail = 0;
-		for (int chunk_num = 0; chunk_num < num_prompt_chunks; chunk_num++) {
-
-			//Skip empty chunks
-			if (prompt_chunks[chunk_num] == NULL) {
-				continue;
-			}
-
-			int* chunk = prompt_chunks[chunk_num];
-
-			int i = 0;
-			while (chunk[i] != -1) {
-
-				//If we run out of context, set fail flag and break out
-				if (process_inference_for_token(m, w, chunk[i], 0) == -1) {
-					fail = 1;
-					goto breakout;
-				}
-
-				printf("\e[2K\e[90mProcessing prompt tokens %d/%d\r\e[0m",
-				       ui_current_token++, num_tokens_in_prompt);
-				i++;
-			}
-		}
-	breakout:
-
-
-		//Erase status line once done processing the prompt
-		printf("\e[2K");
-
-
-		//Did we run out of context while prefilling the prompt?  If so, complain
-		if (fail) {
-			free(tokens);				//Don't leak
-			prompt_chunks[user_input_index] = NULL; //Don't dangle
+		if (w->num_tokens + num_tokens_in_prompt > w->max_tokens) {
+			free(tokens);
+			prompt_chunks[user_input_index] = NULL;
 			printf("Context full!\n");
 			continue;
 		}
 
-		printf("\n");
-
-
-		//UGLY HACK
-		//Due to the way I structured the statefulness of the inference engine, it's kinda jank to move from
-		//feeding the model a prompt to actually doing autoregressive generation.  So, my solution here is to
-		//manually step the model back by one token and re-reun the last forward pass.  That means we do the
-		//forward pass on the last token of the prompt twice, but whatever.
-		//Note: This affects the PRNG for sampling.  Keep that in mind for reproducability if this code changes later.
-		w->num_tokens--;
-		int current_token = w->token_buf[w->num_tokens];
-
-
-		//Do some stuff to make stdin non-blocking on reads so we can poll it in the following loop
-		int old_stdin_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-		fcntl(STDIN_FILENO, F_SETFL, old_stdin_flags | O_NONBLOCK);
-
-		//Do generation!
-		while (1) {
-
-			//Do the thing
-			current_token = process_inference_for_token(m, w, current_token, 1);
-
-
-			//Check if the user tapped ^K during generation
-			//If they did, we want to break out, and I'm gonna do this
-			//the jank way by pretending the model just generated a stop token
-			//because that also inserts the stop token into the context and ends the turn cleanly
-			//Note that this loop will always consume all characters waiting in stdin before exiting
-			//We want this behavior because it prevents a bunch of random stuff from being entered into the command buffer
-			//when the model ends its turn if the user pressed any keys while the model was generating
-			char c;
-			while ((c = getchar()) != EOF) {
-				if (c == C('K')) {
-					current_token = m->stop_token;
-				}
+		int* flat_prompt = (int*)malloc(sizeof(int) * (size_t)num_tokens_in_prompt);
+		if (flat_prompt == NULL) {
+			free(tokens);
+			prompt_chunks[user_input_index] = NULL;
+			printf("Malloc failed!\n");
+			continue;
+		}
+		int p_pos = 0;
+		for (int c_idx = 0; c_idx < num_prompt_chunks; c_idx++) {
+			int* chunk = prompt_chunks[c_idx];
+			if (chunk == NULL) {
+				continue;
 			}
-
-			//Check if context is full or if the model generated a stop token
-			if (current_token == -1 || current_token == m->stop_token) {
-
-				//Make sure to add the stop token to the context instead of dropping it (whoops)
-				if (current_token == m->stop_token) {
-					process_inference_for_token(m, w, current_token, 0);
-				}
-
-				break;
-			}
-
-			//Print out the generated token, or just print out its numeric index, delimited by angle brackets
-			//and colorized output if that token doesn't have a vocab string (which shouldn't happen normally
-			//unless the model is flipping out and generating weird stuff)
-			if (current_token >= 0 && vocab_strings[current_token] != NULL) {
-				print_vocab_string(vocab_strings[current_token]);
-			} else {
-				printf("\e[90m<%d>\e[0m", current_token);
+			for (int i = 0; chunk[i] != -1; i++) {
+				flat_prompt[p_pos++] = chunk[i];
 			}
 		}
 
+		printf("\e[2K\e[90mProcessing prompt (%d tokens)...\r\e[0m", num_tokens_in_prompt);
 
-		//Restore stdin flags to blocking mode
+		/* Batched prefill + sample first generated token */
+		int current_token = prefill_and_sample(m, w, flat_prompt, num_tokens_in_prompt);
+		double t_first_token = now_sec();
+		free(flat_prompt);
+
+		printf("\e[2K\n");
+
+		int old_stdin_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+		fcntl(STDIN_FILENO, F_SETFL, old_stdin_flags | O_NONBLOCK);
+
+		int output_tokens = 0;
+		int decode_steps = 0;
+
+		if (current_token != -1 && current_token != m->stop_token) {
+			if (current_token >= 0 && current_token < m->vocab_size
+			    && vocab_strings[current_token] != NULL) {
+				print_vocab_string(
+					(const unsigned char*)vocab_strings[current_token]);
+			} else {
+				printf("\e[90m<%d>\e[0m", current_token);
+			}
+			output_tokens = 1;
+
+			while (1) {
+				current_token = decode_token(m, w, current_token, 1);
+				decode_steps++;
+
+				int ci;
+				while ((ci = getchar()) != EOF) {
+					if (ci == C('K')) {
+						current_token = m->stop_token;
+					} else if (ci == 0x03) {
+						fcntl(STDIN_FILENO, F_SETFL, old_stdin_flags);
+						reset_term();
+						_exit(130);
+					}
+				}
+				clearerr(stdin);
+
+				if (current_token == -1 || current_token == m->stop_token) {
+					break;
+				}
+
+				output_tokens++;
+				if (current_token >= 0 && current_token < m->vocab_size
+				    && vocab_strings[current_token] != NULL) {
+					print_vocab_string(
+						(const unsigned char*)vocab_strings[current_token]);
+				} else {
+					printf("\e[90m<%d>\e[0m", current_token);
+				}
+			}
+		}
+
+		double t_gen_end = now_sec();
+
+		/* Append stop token to KV cache for multi-turn consistency */
+		if (current_token == m->stop_token) {
+			decode_token(m, w, current_token, 0);
+		}
+
+		/* Put worker pool back to low-power sleep while waiting for next user input */
+		pool_sleep_all(pl);
+
 		fcntl(STDIN_FILENO, F_SETFL, old_stdin_flags);
 
-		printf("\n\n\n");
+		/* Compute and display TTFT, TPOT, and token speeds */
+		double ttft_sec = t_first_token - t_infer_start;
+		double ttft_ms = ttft_sec * 1000.0;
+		double prefill_tps =
+			(ttft_sec > 0.0) ? ((double)num_tokens_in_prompt / ttft_sec) : 0.0;
+		double decode_sec = t_gen_end - t_first_token;
+		double total_sec = t_gen_end - t_infer_start;
 
+		if (decode_steps > 0 && decode_sec > 0.0) {
+			double tpot_ms = (decode_sec * 1000.0) / (double)decode_steps;
+			double decode_tps = (double)decode_steps / decode_sec;
+			printf("\n\e[90m[Stats] TTFT: %.2f ms (Prefill: %.1f tok/s, %d tok) | "
+			       "TPOT: %.2f ms/tok | Speed: %.2f tok/s (%d gen tok, total %.2f s)"
+			       "\e[0m\n\n",
+			       ttft_ms, prefill_tps, num_tokens_in_prompt, tpot_ms, decode_tps,
+			       output_tokens, total_sec);
+		} else {
+			printf("\n\e[90m[Stats] TTFT: %.2f ms (Prefill: %.1f tok/s, %d tok) | "
+			       "TPOT: N/A | Speed: N/A (%d gen tok, total %.2f s)\e[0m\n\n",
+			       ttft_ms, prefill_tps, num_tokens_in_prompt, output_tokens,
+			       total_sec);
+		}
 
-		//Check if we stopped generating because we ran out of context, and if we did, complain
 		if (current_token == -1) {
 			printf("Context full!\n");
 		}
 
-
-		//Don't forget to clean up :)
 		free(tokens);
 		prompt_chunks[user_input_index] = NULL;
 	}
+
+	pool_destroy(pl);
+	return 0;
 }
