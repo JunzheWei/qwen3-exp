@@ -12,19 +12,25 @@ You will probably want to delete the .git dir after cloning.  It's huge and has 
 
 
 
-You can compile the engine like so:
+You can compile the engine with the included Makefile (recommended):
+
+$ make
+
+This builds qwen3_engine_optimized with -O3 and OpenMP parallelization on
+both Linux and macOS.  On macOS, libomp is not installed by default; install
+it first with:
+
+$ brew install libomp
+
+The Makefile auto-detects Darwin vs Linux: on macOS it uses Homebrew libomp
+(-lomp with -rpath), on Linux gcc -fopenmp links libgomp automatically.
+
+If you prefer to compile by hand (slow, single-threaded):
 
 $ cc qwen3_engine.c cJSON.c -lm -o qwen3_engine
 
-This will work, but it will be very, very slow.  You will probably want to compile with optimizations and OpenMP parallelization, and that can be done on linux and WSL with:
-
-$ gcc -O2 -pipe -fomit-frame-pointer -fno-strict-aliasing -DNDEBUG -march=native -mtune=native -ffp-contract=fast -fno-math-errno -fno-trapping-math -fno-signed-zeros -ftree-vectorize -fopt-info-vec-optimized -fopt-info-vec-missed -flto -fno-plt -Wl,-O2 -Wl,--as-needed -fwrapv qwen3_engine.c cJSON.c -lm -fopenmp -o qwen3_engine_optimized
-
-On macOS, things aren't quite so simple.  libomp, which provides OpenMP support, is not installed by default and will need to be installed via homebrew.  You can install libomp with:
-$ brew install libomp
-
-And then compile with:
-$ cc -O3 -DNDEBUG -Xpreprocessor -fopenmp qwen3_engine.c cJSON.c -I$(brew --prefix libomp)/include -L$(brew --prefix libomp)/lib -Wl,-rpath,$(brew --prefix libomp)/lib -lomp -lm -o qwen3_engine_optimized
+Code style is Linux kernel style (see .clang-format; run clang-format -i
+qwen3_engine.c to reformat).  Requires libomp for OpenMP on macOS.
 
 
 

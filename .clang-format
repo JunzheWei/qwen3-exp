@@ -1,0 +1,35 @@
+# Linux kernel style for qwen3_engine.c
+# Based on Documentation/process/coding-style.rst
+Language: C
+BasedOnStyle: LLVM
+
+ColumnLimit: 100
+IndentWidth: 8
+TabWidth: 8
+UseTab: Always
+ContinuationIndentWidth: 8
+IndentCaseLabels: true
+IndentCaseBlocks: false
+BreakBeforeBraces: Linux
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: None
+AllowShortBlocksOnASingleLine: false
+AllowShortCaseLabelsOnASingleLine: false
+SpaceBeforeParens: ControlStatements
+SpacesInParens: Never
+AlignAfterOpenBracket: Align
+AlignOperands: Align
+AlignTrailingComments: Always
+BinPackArguments: true
+BinPackParameters: true
+PointerAlignment: Left
+DerivePointerAlignment: false
+BreakBeforeBinaryOperators: NonAssignment
+BreakBeforeTernaryOperators: false
+BreakConstructorInitializers: BeforeColon
+FixNamespaceComments: true
+SortIncludes: Never
+IncludeBlocks: Preserve
+ReflowComments: false
+MaxEmptyLinesToKeep: 2

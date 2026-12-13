@@ -1,0 +1,13 @@
+# Build artifacts
+qwen3_engine
+qwen3_engine_optimized
+
+# Downloaded model weights (see README.md)
+Qwen3-4B/
+model*.safetensors
+model.safetensors.index.json
+config.json
+tokenizer.json
+
+# macOS
+.DS_Store
