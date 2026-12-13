@@ -4,6 +4,8 @@
 
 全文以 **Qwen3-4B**（`num_layers=36`，`hidden_dim=2560`，`head_dim=128`，`num_q=32`，`num_kv=8`，`gqa=4`，`mlp_dim=9728`，`vocab_size=151936`，`tie_word_embeddings=true`）在 **Apple M4（4P+6E，16 GB 统一内存）** 上的实测参数为基准进行定量剖析。
 
+> 面向“会 C、但没接触过大模型”的读者，有一份科普版说明：**[INFERENCE_GUIDE.md](./INFERENCE_GUIDE.md)**——用打比方的方式讲清推理在干什么、每个 token 怎么流经 36 层、KV Cache 与量化如何工作，并附详细流程图。本文则面向要改代码、做性能优化的读者。
+
 ---
 
 ## 1. 总体架构与核心数据结构

@@ -4,7 +4,7 @@
 
 基于上游 [jakint0sh/qwen3-engine](https://github.com/jakint0sh/qwen3-engine) 深度重构与极致优化：在 **Apple M4（纯 CPU）** 上运行 **Qwen3-4B**，Decode 生成速度从 ~1.2–2.0 tok/s 提升至 **36–38.7 tok/s**（~90–95 GB/s 端到端有效带宽），TTFT（首字延迟）从 12–15 s 降至 **~210 ms**（Prefill 吞吐 ~120 tok/s），模型加载时间缩短至 **~11 s**，内存占用减半至 **~2.8 GB**。
 
-> 📘 完整架构剖析、分阶段执行流程、KV Cache 在 Prefill/Decode 方向的内存读写机制、本地存储要求与未来演进路线详见：**[DESIGN.md](./DESIGN.md)**。
+> 📘 完整架构剖析、分阶段执行流程、KV Cache 在 Prefill/Decode 方向的内存读写机制、本地存储要求与未来演进路线详见：**[DESIGN.md](./DESIGN.md)**。第一次接触大模型的程序员，建议先看科普版 **[INFERENCE_GUIDE.md](./INFERENCE_GUIDE.md)**（含详细流程图）。
 
 - 支持：官方 **Qwen3-4B** BF16 safetensors 检查点（其他 ≤4B 的 Qwen3 BF16 safetensors 模型亦兼容，注意聊天模板 token ID 为 Qwen3 标准配置）
 - 平台：macOS（Apple Silicon 启用 ARMv8.2+ NEON `SDOT` / ARMv8.6 `I8MM` / `FP16` 内联汇编级 intrinsics）、Linux（ARM64 与 x86_64 均提供可移植回退路径）
